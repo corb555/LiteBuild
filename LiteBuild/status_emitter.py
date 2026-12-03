@@ -11,7 +11,7 @@ class StatusEmitter:
     """Emit LiteBuild structured status as newline-delimited JSON.
 
     This transport is intentionally separate from BuildLogger. CLI callers use
-    stderr; tests or in-process integrations may supply another text stream.
+    stderr;.
     """
 
     def __init__(self, output: TextIO = sys.stderr) -> None:

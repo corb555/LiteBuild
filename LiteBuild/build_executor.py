@@ -1,5 +1,13 @@
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from datetime import datetime
+from difflib import get_close_matches
+import math
+import codecs
+import multiprocessing
+import queue
+import threading
 import os
+import re
 import subprocess
 import time
 import traceback
@@ -7,11 +15,11 @@ from typing import Any, Dict, Tuple
 
 import networkx as nx
 
-from LiteBuild.build_logger import BuildLogger, get_logger, LINE_SEPARATOR
+from LiteBuild.build_logger import BuildLogger, LogLevel, get_logger, LINE_SEPARATOR
 from LiteBuild.common import BuildPlan, BuildStep
 from LiteBuild.schema import YAMLSection
 from LiteBuild.status_emitter import StatusEmitter, emit_status
-from LiteBuild.status_message import StepFinish, StepStart, StepsSkipped
+from LiteBuild.status_message import StepFinish, StepStart, StepsSkipped, StepOutputProgress
 
 
 class BuildExecutor:
@@ -44,6 +52,39 @@ class BuildExecutor:
         return step.node_name
 
     @staticmethod
+    def _state_record(
+        command: Dict,
+        *,
+        elapsed_s: float | None = None,
+        previous_record: Dict | None = None,
+    ) -> dict[str, Any]:
+        """Build command-identity state with optional successful execution timing.
+
+        ``elapsed_s`` is historical metadata, not a rebuild trigger. A skipped
+        or adopted step retains its previous valid timing; a successfully run
+        step replaces it with the actual duration. Failed steps never call this.
+        """
+        hashes = command["hashes"]
+        record: dict[str, Any] = {
+            "output": command["output"],
+            "command_template": command["command_template"],
+            "expanded_command": command["expanded_command"],
+            "command_hash": hashes["command"],
+            "input_hash": hashes["inputs"],
+            "params_hash": hashes["params"],
+        }
+
+        duration = elapsed_s
+        if duration is None and isinstance(previous_record, dict):
+            duration = previous_record.get("elapsed_s")
+        if (isinstance(duration, (int, float))
+                and not isinstance(duration, bool)
+                and math.isfinite(duration) and duration > 0):
+            record["elapsed_s"] = float(duration)
+
+        return record
+
+    @staticmethod
     def _snapshot_file(path: str) -> dict[str, Any]:
         """Return existence and mtime state for one dependency path."""
         exists = os.path.exists(path)
@@ -70,6 +111,96 @@ class BuildExecutor:
             seen.add(normalized)
             snapshots.append(cls._snapshot_file(path))
         return snapshots
+
+    @staticmethod
+    def _missing_input_diagnostic(input_path: str, step_name: str) -> str:
+        """Explain a missing declared input using the pipeline's config address.
+
+        The address is useful in both the YAML file and the tabbed editor. A
+        similarly named file is only a suggestion, never an automatic substitute.
+        """
+        path = os.fspath(input_path)
+        directory = os.path.dirname(path) or "."
+        suggestion = None
+        if os.path.isdir(directory):
+            candidates = [name for name in os.listdir(directory)
+                          if os.path.isfile(os.path.join(directory, name))]
+            matches = get_close_matches(os.path.basename(path), candidates, n=1, cutoff=0.6)
+            if matches:
+                suggestion = os.path.join(directory, matches[0])
+
+        lines = [
+            f"Missing required input for step '{step_name}'",
+            f"Missing file: {path}",
+        ]
+        if suggestion is not None:
+            lines.append(f"Possible match: {suggestion}")
+        lines.extend([
+            "To fix:",
+            "  1. Supply the missing file at the expected path.",
+            "  2. Or correct the pipeline configuration:",
+            f"     WORKFLOW / {step_name} / INPUTS",
+            "Command not run.",
+        ])
+        return "\n".join(lines)
+
+    @staticmethod
+    def _validate_required_inputs(
+        command: Dict, snapshots: list[dict[str, Any]], step_name: str = "<unknown>"
+    ) -> str | None:
+        """Reject missing declared inputs immediately before launching a command."""
+        files = {entry["path"]: entry for entry in snapshots}
+        for input_path in command.get("input_files", []):
+            if not files[input_path]["exists"]:
+                return BuildExecutor._missing_input_diagnostic(input_path, step_name)
+        return None
+
+    @staticmethod
+    def _validate_completed_output(
+        command: Dict,
+        snapshots: list[dict[str, Any]],
+        before_snapshots: list[dict[str, Any]] | None = None,
+        step_name: str = "<unknown>",
+    ) -> str | None:
+        """Return an error if a successful command left stale or missing dependencies.
+
+        Compare actual post-execution filesystem mtimes, never persisted state or
+        rounded display timestamps. An output older than any declared input would
+        immediately be scheduled again by BuildPlanner on the next build.
+        """
+        files = {entry["path"]: entry for entry in snapshots}
+        before = {entry["path"]: entry for entry in before_snapshots or []}
+        output_path = command["output"]
+        output = files[output_path]
+        if not output["exists"]:
+            return f"Expected output was not created: {output_path}"
+
+        output_mtime = output["mtime"]
+        for input_path in command.get("input_files", []):
+            item = files[input_path]
+            if not item["exists"]:
+                if before.get(input_path, {}).get("exists"):
+                    return (
+                        f"Required input disappeared while the command ran: {input_path!r}. "
+                        f"Step output: {output_path!r}. Check whether the command "
+                        "or a concurrently running process removed or moved this file. "
+                        f"Declared at WORKFLOW / {step_name} / INPUTS."
+                    )
+                return (
+                    f"Required input missing after execution: {input_path}. "
+                    f"Declared at WORKFLOW / {step_name} / INPUTS. "
+                    "Check for concurrent file changes."
+                )
+            if item["mtime"] > output_mtime:
+                input_time = datetime.fromtimestamp(item["mtime"]).astimezone().isoformat(timespec="seconds")
+                output_time = datetime.fromtimestamp(output_mtime).astimezone().isoformat(timespec="seconds")
+                return (
+                    "OUTPUT_OLDER_THAN_INPUT "
+                    f"input={input_path!r} input_mtime={input_time} "
+                    f"output={output_path!r} output_mtime={output_time}. "
+                    "The next build would schedule this step again."
+                )
+        return None
 
     @staticmethod
     def _debug_file_changes(
@@ -161,8 +292,8 @@ class BuildExecutor:
         if plan.steps_to_skip:
             skipped_names = tuple(step.node_name for step in plan.steps_to_skip)
 
-            logger.info(f"        UP TO DATE — {len(skipped_names)} steps:")
-            logger.info(f"    {', '.join(skipped_names)}")
+            logger.debug(f"      UP TO DATE — {len(skipped_names)} steps:")
+            logger.debug(f"    {', '.join(skipped_names)}")
             logger.blank()
 
             state_changed = False
@@ -170,13 +301,11 @@ class BuildExecutor:
                 if not step.command.get("adopt_state"):
                     continue
 
-                output_path = step.command["output"]
                 state_key = self._state_key_for_step(step)
-                self.build_state[state_key] = {
-                    "output": output_path,
-                    "hashes": step.command["hashes"],
-                    "mtime": os.path.getmtime(output_path),
-                }
+                self.build_state[state_key] = self._state_record(
+                    step.command,
+                    previous_record=self.build_state.get(state_key),
+                )
                 self._debug_state_write(
                     logger,
                     step=step,
@@ -198,7 +327,7 @@ class BuildExecutor:
             logger.info("✅ PLAN COMPLETE — nothing to rebuild")
             return True
 
-        logger.info(f"    {total_to_run} steps to run:")
+        logger.debug(f"    {total_to_run} steps to run.")
         logger.blank()
 
         worker_init_info = logger.get_worker_init_info()
@@ -215,6 +344,39 @@ class BuildExecutor:
             for index, step in enumerate(plan.steps_to_run, start=1)
         }
 
+        # Multiprocessing workers cannot directly use the coordinator's emitter.
+        # A per-build queue transports only transient progress; permanent records
+        # continue through the existing file-locked BuildLogger.
+        with multiprocessing.Manager() as progress_manager:
+            progress_queue = progress_manager.Queue()
+            progress_stop = threading.Event()
+
+            def forward_progress() -> None:
+                while not progress_stop.is_set() or not progress_queue.empty():
+                    try:
+                        step_name, text = progress_queue.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+                    emit_status(status_emitter, StepOutputProgress(name=step_name, text=text))
+
+            progress_thread = threading.Thread(target=forward_progress, daemon=True)
+            progress_thread.start()
+            try:
+                return self._execute_generations(
+                    plan, logger, status_emitter, tasks_to_run_map, step_indices,
+                    total_to_run, step_timings, build_start_time, progress_queue,
+                    initializer, initargs,
+                )
+            finally:
+                progress_stop.set()
+                progress_thread.join(timeout=5)
+
+    def _execute_generations(
+        self, plan, logger, status_emitter, tasks_to_run_map, step_indices,
+        total_to_run, step_timings, build_start_time, progress_queue,
+        initializer, initargs,
+    ) -> bool:
+        """Execute DAG generations; preserve the existing scheduler behavior."""
         for generation in nx.topological_generations(plan.execution_graph):
             if self._stop_requested():
                 self.stopped = True
@@ -258,7 +420,7 @@ class BuildExecutor:
                         status_text = step.reason_code.status_text(step.context)
                         logger.info("")
                         logger.info(
-                            f"▶️  STEP {step.node_name} "
+                            f"▶️   {step.node_name} "
                             f"[{step_index}/{total_to_run}] - {status_text}"
                         )
 
@@ -277,6 +439,7 @@ class BuildExecutor:
                             (
                                 step.node_name,
                                 step.command,
+                                progress_queue,
                             ),
                         )
                         futures[future] = step
@@ -330,7 +493,7 @@ class BuildExecutor:
 
                         if status == "EXECUTED":
                             logger.info(
-                                f"✅ STEP {step_name} — {elapsed_s:.2f}s"
+                                f"✅ {step_name} Done — {elapsed_s:.2f}s"
                             )
 
                             emit_status(
@@ -344,16 +507,16 @@ class BuildExecutor:
                             )
 
                             state_key = self._state_key_for_step(step)
-                            self.build_state[state_key] = {
-                                "output": result_data["output_path"],
-                                "hashes": result_data["hashes"],
-                                "mtime": result_data["mtime"],
-                            }
+                            self.build_state[state_key] = self._state_record(
+                                step.command,
+                                elapsed_s=elapsed_s,
+                                previous_record=self.build_state.get(state_key),
+                            )
                             self._debug_state_write(
                                 logger,
                                 step=step,
                                 state_key=state_key,
-                                command_hash=result_data["hashes"].get("command"),
+                                command_hash=step.command["hashes"]["command"],
                                 reason="successful execution",
                             )
                             self.state_manager.save_state(self.build_state)
@@ -363,8 +526,7 @@ class BuildExecutor:
                             status_text = result_data["status_text"]
 
                             logger.blank()
-                            logger.error(f"STEP {step_name} failed")
-                            logger.info(f"    {status_text}")
+                            logger.error(f"[{step_name}] {status_text}")
 
                             emit_status(
                                 status_emitter,
@@ -406,7 +568,7 @@ class BuildExecutor:
 
     @staticmethod
     def _run_single_command(
-        task: Tuple[str, Dict],
+        task: Tuple[str, Dict, Any],
     ) -> Tuple[str, Dict]:
         """Run one child command and stream its diagnostic output.
 
@@ -417,25 +579,35 @@ class BuildExecutor:
         do not become a flood of unrelated permanent log lines.
         """
         logger = get_logger()
-        step_name, command = task
+        step_name, command, progress_queue = task
         output_path = command["output"]
         cmd_string = command["cmd_string"]
-
-        logger.info(f"    Command: {_truncate(cmd_string)}")
 
         before_snapshot = BuildExecutor._snapshot_step_files(command)
         start_time = time.perf_counter()
 
         try:
+            input_error = BuildExecutor._validate_required_inputs(command, before_snapshot, step_name)
+            if input_error is not None:
+                return (
+                    "FAILED",
+                    {
+                        "step_name": step_name,
+                        "elapsed_time": time.perf_counter() - start_time,
+                        "status_text": input_error,
+                        "before_snapshot": before_snapshot,
+                        "after_snapshot": before_snapshot,
+                    },
+                )
+
+            logger.debug(f"    Command: {_truncate(cmd_string)}")
             process = subprocess.Popen(
                 cmd_string,
                 shell=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
+                text=False,
+                bufsize=0,
             )
 
             if process.stdout is None:
@@ -445,6 +617,7 @@ class BuildExecutor:
                 process.stdout,
                 logger=logger,
                 step_name=step_name,
+                progress=lambda text: progress_queue.put((step_name, text)),
             )
 
             return_code = process.wait()
@@ -463,33 +636,27 @@ class BuildExecutor:
                     },
                 )
 
-            if not os.path.exists(output_path):
-                after_snapshot = BuildExecutor._snapshot_step_files(command)
+            after_snapshot = BuildExecutor._snapshot_step_files(command)
+            validation_error = BuildExecutor._validate_completed_output(
+                command, after_snapshot, before_snapshot, step_name
+            )
+            if validation_error is not None:
                 return (
                     "FAILED",
                     {
                         "step_name": step_name,
                         "elapsed_time": elapsed_s,
-                        "status_text": f"Expected output was not created: {output_path}",
+                        "status_text": validation_error,
                         "before_snapshot": before_snapshot,
                         "after_snapshot": after_snapshot,
                     },
                 )
-
-            after_snapshot = BuildExecutor._snapshot_step_files(command)
 
             return (
                 "EXECUTED",
                 {
                     "step_name": step_name,
                     "output_path": output_path,
-                    "hashes": command["hashes"],
-                    # State mtime represents the successful completion time of
-                    # this step, not necessarily the output file's mtime. Some
-                    # incremental tools intentionally leave an unchanged output
-                    # untouched, so its filesystem mtime may remain older than
-                    # inputs that the step has already processed successfully.
-                    "mtime": time.time(),
                     "elapsed_time": elapsed_s,
                     "status_text": "Done",
                     "before_snapshot": before_snapshot,
@@ -556,59 +723,137 @@ class BuildExecutor:
         )
 
 
-def _stream_tool_output(
-    stream,
-    *,
-    logger: BuildLogger,
-    step_name: str,
-) -> None:
-    """Normalize child terminal output into readable diagnostic log records.
+def _stream_tool_output(stream, *, logger: BuildLogger, step_name: str, progress=None) -> None:
+    """Stream child output, preserving CR repaint vs LF permanent lines.
 
-    LF commits a normal log line. CR replaces the current transient terminal
-    line. Only the latest transient value is retained until a following LF,
-    another normal line, or end-of-stream. This keeps tqdm/GDAL-style progress
-    useful without recording every terminal repaint.
+    Read binary data rather than universal-newline text streams. CRLF commits
+    one ordinary log line. Bare CR replaces a transient line; no repaint goes
+    into BuildLogger. Final unterminated text is retained as a normal record.
     """
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     buffer = ""
-    transient = ""
+    pending_cr = False
+    traceback_state = _ToolTracebackState()
+
+    def consume(text: str) -> None:
+        nonlocal buffer, pending_cr
+        for char in text:
+            if pending_cr:
+                pending_cr = False
+                if char == "\n":
+                    if buffer:
+                        _log_tool_line(logger, step_name, buffer, traceback_state)
+                    buffer = ""
+                    continue
+                # Previous CR ended a terminal repaint, not a log record.
+                if buffer and progress is not None:
+                    progress(buffer)
+                buffer = ""
+            if char == "\r":
+                pending_cr = True
+            elif char == "\n":
+                if buffer:
+                    _log_tool_line(logger, step_name, buffer, traceback_state)
+                buffer = ""
+            else:
+                buffer += char
 
     while True:
-        chunk = stream.read(1)
-        if chunk == "":
+        chunk = stream.read(4096)
+        if not chunk:
             break
+        consume(decoder.decode(chunk))
+    consume(decoder.decode(b"", final=True))
+    if pending_cr:
+        if buffer and progress is not None:
+            progress(buffer)
+    elif buffer:
+        _log_tool_line(logger, step_name, buffer, traceback_state)
 
-        if chunk == "\r":
-            if buffer:
-                transient = buffer
-                buffer = ""
-            continue
 
-        if chunk == "\n":
-            text = buffer or transient
-            if text:
-                _log_tool_line(logger, step_name, text)
-            buffer = ""
-            transient = ""
-            continue
+class _ToolTracebackState:
+    """Track a Python traceback within one subprocess output stream.
 
-        buffer += chunk
+    Python emits tracebacks as multiple unstructured lines. A standalone
+    severity check identifies the header but misses its frames and diagnostics.
+    After the exception line, indented continuation lines remain part of the
+    traceback; the next ordinary unindented line resumes normal classification.
+    """
 
-    final_text = buffer or transient
-    if final_text:
-        _log_tool_line(logger, step_name, final_text)
+    def __init__(self) -> None:
+        self.active = False
+        self.exception_seen = False
+
+    def is_traceback_line(self, text: str) -> bool:
+        stripped = text.strip()
+        if stripped.startswith("Traceback (most recent call last):"):
+            self.active = True
+            self.exception_seen = False
+            return True
+
+        if not self.active:
+            return False
+
+        if not stripped:
+            self.active = False
+            self.exception_seen = False
+            return False
+
+        # Exception chaining can start another traceback after the initial one.
+        if stripped.startswith((
+            "During handling of the above exception, another exception occurred:",
+            "The above exception was the direct cause of the following exception:",
+        )):
+            self.exception_seen = False
+            return True
+
+        if self.exception_seen and not text[0].isspace():
+            # A new ordinary log record follows the exception and its indented
+            # diagnostics. Explicit severity prefixes are handled normally too.
+            self.active = False
+            self.exception_seen = False
+            return False
+
+        # Python exception summaries are unindented and follow the frames.
+        # Catch custom exception names as well as standard *Error classes.
+        if not text[0].isspace() and re.match(r"^[\w.]+(?::|$)", text):
+            self.exception_seen = True
+
+        return True
 
 
 def _log_tool_line(
     logger: BuildLogger,
     step_name: str,
     text: str,
+    traceback_state: _ToolTracebackState | None = None,
 ) -> None:
-    """Write one child-tool line with stable subsystem identification."""
+    """Write a child-tool line, preserving traceback severity across lines."""
     if not text:
         return
 
-    logger.info(
-        f"    [{step_name}] {_truncate(text)}"
+    # Subprocesses use the shared line-oriented severity convention. Preserve
+    # their visible prefixes (including symbol-only continuation markers), but
+    # carry the detected severity into BuildLogger rather than reporting every
+    # child line as INFO. Do not apply a second severity prefix.
+    stripped = text.lstrip()
+    if traceback_state is not None and traceback_state.is_traceback_line(text):
+        severity = LogLevel.ERROR
+    elif stripped.startswith(("❌", "ERROR ", "CRITICAL ")):
+        severity = LogLevel.ERROR
+    elif stripped.startswith(("⚠️", "⚠", "WARNING ", "WARN ")):
+        severity = LogLevel.WARNING
+    elif stripped == "DEBUG" or stripped.startswith("DEBUG "):
+        severity = LogLevel.DEBUG
+    else:
+        severity = LogLevel.INFO
+
+    # Preserve the child's detected severity. BuildLogger applies the configured
+    # threshold: INFO suppresses DEBUG; DEBUG retains it without relabeling.
+    logger.log(
+        f"    [{step_name}] {_truncate(text)}",
+        level=severity,
+        show_level=False,
     )
 
 

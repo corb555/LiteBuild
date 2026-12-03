@@ -6,6 +6,8 @@ from typing import Any, Callable, Optional, TextIO, Tuple, Union
 
 from filelock import FileLock
 
+from LiteBuild.severity_formatter import format_severity_lines
+
 
 _logger_instance = None
 
@@ -66,13 +68,19 @@ class BuildLogger:
         else:
             raise ValueError(f"Invalid logger output: {type(output)}")
 
-    def log(self, message: str, level: LogLevel = LogLevel.INFO) -> None:
-        """Write one human-readable log record."""
+    def log(self, message: str, level: LogLevel = LogLevel.INFO, *,
+            show_level: bool = True) -> None:
+        """Write one record, formatting severity on every nonempty line.
+
+        ``show_level=False`` retains compatibility with callers that explicitly
+        suppress visible severity. Use ``write_raw`` for subprocess output.
+        """
         if level < self.level:
             return
-
-        formatted_message = f"{message.rstrip(chr(10) + chr(13))}\n"
-        self._write(formatted_message)
+        message = message.rstrip("\r\n")
+        if show_level:
+            message = format_severity_lines(message, int(level))
+        self._write(f"{message}\n")
 
     def write_raw(self, text: str, level: LogLevel = LogLevel.INFO) -> None:
         """Write already-formatted text without changing CR/LF characters."""
@@ -101,15 +109,11 @@ class BuildLogger:
 
     def warning(self, message: str, *, show_level: bool = True) -> None:
         """Write a warning, optionally suppressing the visual severity prefix."""
-        if show_level:
-            message = f"⚠️  WARNING  {message}"
-        self.log(message, level=LogLevel.WARNING)
+        self.log(message, level=LogLevel.WARNING, show_level=show_level)
 
     def error(self, message: str, *, show_level: bool = True) -> None:
         """Write an error, optionally suppressing the visual severity prefix."""
-        if show_level:
-            message = f"❌ ERROR  {message}"
-        self.log(message, level=LogLevel.ERROR)
+        self.log(message, level=LogLevel.ERROR, show_level=show_level)
 
     def close(self) -> None:
         """Close the file logger and remove its lock file.

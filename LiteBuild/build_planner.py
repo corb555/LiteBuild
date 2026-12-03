@@ -1,8 +1,11 @@
 import difflib
+import math
 import os
 import re
+import shlex
 import time
 from pathlib import Path
+from dataclasses import dataclass
 from typing import Dict, Tuple
 
 import networkx as nx
@@ -13,12 +16,44 @@ from LiteBuild.common import BuildPlan, BuildStep, ReasonCode
 from LiteBuild.dependency_graph import DependencyGraph
 from LiteBuild.provenance import ProvenanceAnalysis, analyze_provenance
 from LiteBuild.schema import YAMLSection
+from LiteBuild.namespace_resolver import NamespaceResolver
+
+
+@dataclass(frozen=True)
+class PlanTimingEstimate:
+    """Historical timing for the scheduled work in one profile build.
+
+    `estimated_total_s` is present only in time-based mode. The estimate is
+    intentionally the sum of the last successful durations, without predicting
+    parallel speedup. A missing/invalid duration selects step-count fallback.
+    """
+
+    mode: str  # "time" or "steps"
+    estimated_total_s: float | None
+    missing_steps: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ResolvedWorkflow:
+    """One profile's resolved commands, execution graph, and variable context.
+
+    Constructed before freshness checks. Pass the same object into plan_build()
+    to avoid generating commands or resolving templates a second time.
+    """
+
+    profile_name: str
+    final_step_name: str | None
+    command_map: Dict
+    execution_graph: nx.DiGraph
+    context: Dict
 
 
 class BuildPlanner:
     """Analyze per-context workflow state and produce an incremental build plan."""
 
-    def __init__(self, config: Dict, build_state: Dict):
+    def __init__(self, config: Dict, build_state: Dict, *,
+                 diagnose_rebuild: bool = True,
+                 state_file_path: str | os.PathLike | None = None):
         """Initialize the planner with the engine-loaded build-state snapshot.
 
         ``BuildEngine`` owns state-file loading and validation. The same in-memory
@@ -27,8 +62,14 @@ class BuildPlanner:
         """
         self.config = config
         self.build_state = build_state
+        # Read after plan_build(); BuildEngine can pass this to the status protocol.
+        # It is deliberately not part of the command hash or rebuild decisions.
+        self.timing_estimate = PlanTimingEstimate("steps", None)
         self.logger = get_logger()
         self._special_input_resolution: dict[str, dict[str, str]] = {}
+        self.diagnose_rebuild = diagnose_rebuild
+        # Provided by BuildEngine, which owns state-file selection/loading.
+        self.state_file_path = os.fspath(state_file_path) if state_file_path is not None else None
 
     @staticmethod
     def _normalize_path(path: str) -> str:
@@ -55,47 +96,76 @@ class BuildPlanner:
                 "'.', '-', and '_'. Names beginning with '_' are reserved by LiteBuild."
             )
 
+    @staticmethod
+    def _plan_field(value: object) -> str:
+        """Shell-quote fields so diagnostic events stay on one physical line."""
+        return shlex.quote(str(value).replace("\r", "\\r").replace("\n", "\\n"))
+
+    @staticmethod
+    def _plan_time(value: object) -> str:
+        """Format an actual LiteBuild timestamp to local time at second precision."""
+        if value is None:
+            return "NOT_RECORDED"
+        try:
+            from datetime import datetime
+            return datetime.fromtimestamp(float(value)).astimezone().isoformat(timespec="seconds")
+        except (ValueError, TypeError, OverflowError, OSError):
+            return f"INVALID:{value!r}"
+
+    def _plan_event(self, event: str, **fields: object) -> None:
+        if not self.diagnose_rebuild:
+            return
+        parts = ["BUILD_PLAN", event]
+        parts.extend(f"{key}={self._plan_field(value)}" for key, value in fields.items())
+        self.logger.debug(" ".join(parts))
+
+    def _plan_file(self, command: Dict, role: str, path: str,
+                   reference_mtime: float | None = None,
+                   comparison: str = "NOT_CHECKED",
+                   *, fs_mtime: float | None = None) -> None:
+        """Log the already-read filesystem mtime without repeating file I/O."""
+        if not self.diagnose_rebuild:
+            return
+        self._plan_event(
+            "FILE", profile=command.get("profile_name", ""),
+            step=command["node_name"], role=role, file=os.path.abspath(path),
+            fs=self._plan_time(fs_mtime), reference=self._plan_time(reference_mtime),
+            reference_source="FILESYSTEM", comparison=comparison,
+        )
+
     def _check_inputs_against_mtime(
         self,
         command: Dict,
         produced_outputs: set[str],
         reference_mtime: float,
     ) -> Tuple[ReasonCode, str]:
-        """Compare step inputs with a reference output/build timestamp."""
+        """Compare each declared input mtime with the actual output file mtime."""
         for input_file in command["input_files"]:
             self.logger.debug(f"    input: {input_file}")
-
-            if not os.path.exists(input_file):
+            try:
+                input_mtime = os.path.getmtime(input_file)
+            except FileNotFoundError:
+                self._plan_file(command, "input", input_file, reference_mtime, "MISSING")
                 normalized_input = self._normalize_path(input_file)
-
                 if normalized_input in produced_outputs:
-                    self.logger.debug(
-                        "      exists: no; produced by current DAG"
-                    )
+                    self.logger.debug("      exists: no; produced by current DAG")
                     continue
-
-                self.logger.debug(
-                    "      exists: no; not produced by current DAG"
-                )
-                self._debug_decision(
-                    ReasonCode.MISSING_INPUT,
-                    input_file,
-                )
+                self.logger.debug("      exists: no; not produced by current DAG")
+                self._debug_decision(ReasonCode.MISSING_INPUT, input_file)
                 return ReasonCode.MISSING_INPUT, input_file
 
-            input_mtime = os.path.getmtime(input_file)
             self.logger.debug(
-                "      mtime: "
-                f"{input_mtime:.6f} ({time.ctime(input_mtime)})"
+                f"      mtime: {input_mtime:.6f} ({time.ctime(input_mtime)})"
             )
-
+            self._plan_file(command, "input", input_file, reference_mtime,
+                            "NEWER" if input_mtime > reference_mtime else "CURRENT",
+                            fs_mtime=input_mtime)
             if input_mtime > reference_mtime:
                 context = os.path.basename(input_file)
-                self.logger.debug("      newer than reference: yes")
+                self.logger.debug("      newer than output: yes")
                 self._debug_decision(ReasonCode.NEWER_INPUT, context)
                 return ReasonCode.NEWER_INPUT, context
-
-            self.logger.debug("      newer than reference: no")
+            self.logger.debug("      newer than output: no")
 
         return ReasonCode.UP_TO_DATE, ""
 
@@ -177,79 +247,60 @@ class BuildPlanner:
         return os.path.join(*remaining) if remaining else ""
 
     def _format_missing_input_error(self, node_name: str, input_file: str) -> str:
-        """Return a focused diagnostic for a missing source input."""
-        absolute_path = os.path.abspath(input_file)
+        """Identify a missing dependency and the configuration address to fix.
+
+        Keep the message useful in both the LiteBuild CLI and the GUI YAML
+        editor. Detailed path-resolution information belongs in DEBUG logs.
+        """
         lines = [
-            f"Cannot build step '{node_name}': required input was not found.",
+            f"Missing required input for step '{node_name}'",
             "",
-            "Resolved path:",
-            f"  {input_file}",
+            f"Missing file: {input_file}",
         ]
 
-        if os.path.normpath(absolute_path) != os.path.normpath(input_file):
-            lines.extend([
-                "",
-                "Resolved from current working directory as:",
-                f"  {absolute_path}",
-            ])
-
-        special = self._special_input_resolution.get(
-            self._normalize_path(input_file)
+        suggestion = (
+            self._nearby_name_suggestion(input_file)
+            or self._case_insensitive_match(input_file)
         )
-        if special is not None:
-            input_directory = special["input_directory"]
-            original_input = special["original_input"]
+        if suggestion and self._normalize_path(suggestion) != self._normalize_path(input_file):
+            lines.append(f"Possible match: {suggestion}")
 
+        special = self._special_input_resolution.get(self._normalize_path(input_file))
+        lines.extend(["", "To fix:", "  1. Supply the missing file at the expected path."])
+
+        if special is None:
             lines.extend([
-                "",
-                "This input came from INPUT_FILES. LiteBuild automatically prepends",
-                "INPUT_DIRECTORY to INPUT_FILES entries.",
-                "",
-                f"  INPUT_DIRECTORY: {input_directory}",
-                f"  INPUT_FILES:     {original_input}",
+                "  2. Or correct the pipeline configuration:",
+                f"     WORKFLOW / {node_name} / INPUTS",
             ])
-
+        else:
+            # INPUT_FILES is resolved from INPUT_DIRECTORY in the build profile
+            # or general context, not from the step's WORKFLOW / INPUTS list.
+            lines.extend([
+                "  2. Or correct PROFILES.<name>.INPUT_FILES / DIR.INPUT in the",
+                "     pipeline configuration (or PROFILES.<name>.DIR.INPUT).",
+            ])
             corrected = self._duplicate_input_directory_hint(
-                input_directory,
-                original_input,
+                special["input_directory"], special["original_input"]
             )
             if corrected is not None:
-                directory_name = Path(os.path.normpath(input_directory)).name
-                lines.extend([
-                    "",
-                    "Possible duplicate input directory:",
-                    f"  INPUT_DIRECTORY already ends in '{directory_name}',",
-                    f"  and INPUT_FILES also begins with '{directory_name}'.",
-                    "",
-                    "Did you mean:",
-                    f"  {corrected or '.'}",
-                ])
+                lines.append(f"     Possible INPUT_FILES correction: {corrected or '.'}")
 
-        missing_component = self._first_missing_path_component(input_file)
-        if missing_component is not None:
-            lines.extend([
-                "",
-                "First missing path component:",
-                f"  {missing_component}",
-            ])
-
-            suggestion = self._nearby_name_suggestion(input_file)
-            if suggestion is not None:
-                lines.extend([
-                    "",
-                    "Did you mean:",
-                    f"  {suggestion}",
-                ])
-        else:
-            case_match = self._case_insensitive_match(input_file)
-            if case_match is not None:
-                lines.extend([
-                    "",
-                    "A path differing only by letter case exists:",
-                    f"  {case_match}",
-                ])
-
+        lines.append("Command not run.")
         return "\n".join(lines)
+
+    def _log_hash_changes(self, command: Dict, stored_state: Dict) -> bool:
+        """Report only changed hashes; only the command hash affects planning."""
+        stored_hashes = stored_state.get("hashes", {})
+        current_hashes = command["hashes"]
+        command_changed = stored_hashes.get("command") != current_hashes["command"]
+        for name in ("command", "template", "inputs", "params"):
+            old = stored_hashes.get(name)
+            new = current_hashes.get(name)
+            if old is not None and new is not None and old != new:
+                if self.diagnose_rebuild:
+                    self.logger.debug(f"BUILD_PLAN HASH step={self._plan_field(command['node_name'])} {name} changed")
+        return command_changed
 
     def _is_step_outdated(
         self,
@@ -257,136 +308,56 @@ class BuildPlanner:
         produced_outputs: set[str],
         force_rebuild: bool = False,
     ) -> Tuple[ReasonCode, str]:
-        """Return LiteBuild's freshness decision for one workflow step.
+        """Use generated-command identity and real filesystem freshness only.
 
-        INFO-level logging reports the final plan elsewhere. This method writes
-        detailed freshness diagnostics only at DEBUG level.
+        The state loader owns distinguishing missing from obsolete state files.
+        No record here means the existing output may be adopted if current.
         """
         output_path = command["output"]
         node_name = command["node_name"]
         profile_name = command.get("profile_name", "")
-
         self.logger.blank(level=LogLevel.DEBUG)
         self.logger.debug(f"PLAN  {node_name}")
-        self.logger.debug(
-            f"    profile: {profile_name or '<no profile>'}"
-        )
+        self.logger.debug(f"    profile: {profile_name or '<no profile>'}")
+
+        try:
+            output_mtime = os.path.getmtime(output_path)
+        except FileNotFoundError:
+            output_mtime = None
+        output_exists = output_mtime is not None
+        self._plan_file(command, "output", output_path, output_mtime,
+                        fs_mtime=output_mtime)
 
         if force_rebuild:
             self._debug_decision(ReasonCode.FORCED)
             return ReasonCode.FORCED, ""
-
-        if not os.path.exists(output_path):
-            self.logger.debug("    output exists: no")
+        if not output_exists:
             self._debug_decision(ReasonCode.MISSING_OUTPUT)
             return ReasonCode.MISSING_OUTPUT, os.path.basename(output_path)
 
-        self.logger.debug("    output exists: yes")
-
         stored_state = self.build_state.get(node_name)
         self._debug_state_lookup(
-            profile_name=profile_name,
-            node_name=node_name,
-            stored_state=stored_state,
+            profile_name=profile_name, node_name=node_name, stored_state=stored_state,
         )
-        self._debug_output_state(
-            output_path=output_path,
-            stored_state=stored_state,
-        )
-
-        if not stored_state:
-            self.logger.debug("    tracked: no")
-
-            output_mtime = os.path.getmtime(output_path)
-            self.logger.debug(
-                "    bootstrap reference mtime: "
-                f"{output_mtime:.6f} ({time.ctime(output_mtime)})"
-            )
-
-            reason_code, context = self._check_inputs_against_mtime(
-                command,
-                produced_outputs,
-                output_mtime,
-            )
-
-            if reason_code != ReasonCode.UP_TO_DATE:
-                return reason_code, context
-
-            # The existing output is current by normal timestamp rules. Do not
-            # rebuild it merely because this state namespace has no prior record.
-            # BuildExecutor will persist state for this skipped step.
+        if stored_state:
+            if self._log_hash_changes(command, stored_state):
+                self._debug_decision(ReasonCode.COMMAND_CHANGED)
+                return ReasonCode.COMMAND_CHANGED, ""
+        else:
+            # Existing output with no usable per-step record: adopt only after
+            # the filesystem freshness check. Missing-file policy is owned by
+            # BuildStateManager/BuildEngine and will be integrated separately.
             command["adopt_state"] = True
-            self.logger.debug("    state: adopt existing output")
-            self._debug_decision(ReasonCode.UP_TO_DATE)
-            return ReasonCode.UP_TO_DATE, ""
+            self.logger.debug("    state: no record; check filesystem for adoption")
 
-        self.logger.debug("    tracked: yes")
-
-        stored_output = stored_state.get("output")
-        if stored_output != output_path:
-            self.logger.debug(
-                "    output path: changed "
-                f"({stored_output!r} -> {output_path!r})"
-            )
-            self._debug_decision(ReasonCode.OUTPUT_CHANGED)
-            return ReasonCode.OUTPUT_CHANGED, ""
-
-        self.logger.debug("    output path: match")
-
-        stored_hashes = stored_state.get("hashes", {})
-        current_hashes = command["hashes"]
-
-        self._debug_hash_comparison(
-            label="command hash",
-            stored_value=stored_hashes.get("command"),
-            current_value=current_hashes.get("command"),
-        )
-        if stored_hashes.get("command") != current_hashes.get("command"):
-            self._debug_decision(ReasonCode.COMMAND_CHANGED)
-            return ReasonCode.COMMAND_CHANGED, ""
-
-        self._debug_hash_comparison(
-            label="input-list hash",
-            stored_value=stored_hashes.get("inputs"),
-            current_value=current_hashes.get("inputs"),
-        )
-        if stored_hashes.get("inputs") != current_hashes.get("inputs"):
-            self._debug_decision(ReasonCode.INPUTS_CHANGED)
-            return ReasonCode.INPUTS_CHANGED, ""
-
-        self._debug_hash_comparison(
-            label="parameter hash",
-            stored_value=stored_hashes.get("params"),
-            current_value=current_hashes.get("params"),
-        )
-        if stored_hashes.get("params") != current_hashes.get("params"):
-            self._debug_decision(ReasonCode.PARAMS_CHANGED)
-            return ReasonCode.PARAMS_CHANGED, ""
-
-        # Preserve the existing small pause before filesystem timestamp checks.
-        time.sleep(0.1)
-
-        last_build_mtime = stored_state["mtime"]
         self.logger.debug(
-            "    freshness reference from persisted state: "
-            f"{last_build_mtime:.6f} ({time.ctime(last_build_mtime)})"
+            f"    output filesystem mtime: {output_mtime:.6f} ({time.ctime(output_mtime)})"
         )
-
-        current_output_mtime = os.path.getmtime(output_path)
-        self.logger.debug(
-            "    current filesystem output mtime: "
-            f"{current_output_mtime:.6f} ({time.ctime(current_output_mtime)})"
-        )
-
         reason_code, context = self._check_inputs_against_mtime(
-            command,
-            produced_outputs,
-            last_build_mtime,
+            command, produced_outputs, output_mtime,
         )
-
         if reason_code != ReasonCode.UP_TO_DATE:
             return reason_code, context
-
         self._debug_decision(ReasonCode.UP_TO_DATE)
         return ReasonCode.UP_TO_DATE, ""
 
@@ -437,42 +408,6 @@ class BuildPlanner:
             f"      match: {'yes' if stored_value == current_value else 'no'}"
         )
 
-    def _debug_output_state(
-        self,
-        *,
-        output_path: str,
-        stored_state: Dict | None,
-    ) -> None:
-        """Log current filesystem output state beside persisted state metadata."""
-        self.logger.debug("    output state:")
-        self.logger.debug(f"      path: {output_path}")
-
-        if os.path.exists(output_path):
-            output_mtime = os.path.getmtime(output_path)
-            self.logger.debug("      exists: yes")
-            self.logger.debug(
-                "      filesystem mtime: "
-                f"{output_mtime:.6f} ({time.ctime(output_mtime)})"
-            )
-        else:
-            self.logger.debug("      exists: no")
-
-        if stored_state is None:
-            self.logger.debug("      persisted mtime: <no state record>")
-            return
-
-        stored_mtime = stored_state.get("mtime")
-        if stored_mtime is None:
-            self.logger.debug("      persisted mtime: <missing>")
-        else:
-            self.logger.debug(
-                "      persisted mtime: "
-                f"{stored_mtime:.6f} ({time.ctime(stored_mtime)})"
-            )
-
-        stored_output = stored_state.get("output")
-        self.logger.debug(f"      persisted output: {stored_output!r}")
-
     def _check_provenance(
         self,
         command_map: Dict,
@@ -503,6 +438,8 @@ class BuildPlanner:
             command_map,
             provenance_config,
             context,
+            resolver=lambda value, mapping: NamespaceResolver(mapping).resolve(
+                value, location="PROVENANCE"),
         )
 
         if analysis.ambiguous:
@@ -521,7 +458,7 @@ class BuildPlanner:
             )
 
         if analysis.missing and mode == "warn":
-            self.logger.warning("Missing provenance:")
+            self.logger.info("🔸 Missing provenance:")
             for source_file in analysis.missing:
                 self.logger.warning(
                     f"    {source_file}",
@@ -602,21 +539,96 @@ class BuildPlanner:
         return output_owners
 
 
-    def plan_build(
+    def _estimate_scheduled_timing(self, steps_to_run: list[BuildStep]) -> PlanTimingEstimate:
+        """Sum valid last-success durations, or select step-count fallback.
+
+        Only steps actually scheduled to execute are considered. Skipped and
+        cached steps have no effect on either completeness or total duration.
+        No filesystem calls, command edits, or state mutations occur here.
+        """
+        if not steps_to_run:
+            return PlanTimingEstimate("steps", None)
+
+        total = 0.0
+        missing: list[str] = []
+        for step in steps_to_run:
+            record = self.build_state.get(step.node_name)
+            duration = record.get("elapsed_s") if isinstance(record, dict) else None
+            if (isinstance(duration, bool) or
+                    not isinstance(duration, (int, float)) or
+                    not math.isfinite(duration) or duration <= 0):
+                missing.append(step.node_name)
+            else:
+                total += float(duration)
+
+        if missing or not math.isfinite(total) or total <= 0:
+            return PlanTimingEstimate("steps", None, tuple(missing))
+        return PlanTimingEstimate("time", total)
+
+    def resolve_workflow(
         self,
         profile_name: str,
         final_step_name: str | None = None,
-        force_rebuild: bool = False,
-    ) -> BuildPlan:
-        """Create the incremental build plan for one profile."""
+    ) -> ResolvedWorkflow:
+        """Resolve one workflow without freshness checks or filesystem writes.
+
+        The returned data can be consumed by manifest generation and then
+        reused by plan_build(). Provenance policy and freshness validation
+        remain part of planning, rather than this resolution-only operation.
+        """
         command_map, execution_graph, context = (
             self._generate_command_map_graph_and_context(
                 profile_name,
                 final_step_name,
             )
         )
+        for node_name, command in command_map.items():
+            command["node_name"] = node_name
+            command["profile_name"] = profile_name
+        return ResolvedWorkflow(
+            profile_name=profile_name,
+            final_step_name=final_step_name,
+            command_map=command_map,
+            execution_graph=execution_graph,
+            context=context,
+        )
 
+    def plan_build(
+        self,
+        profile_name: str,
+        final_step_name: str | None = None,
+        force_rebuild: bool = False,
+        *,
+        resolved_workflow: ResolvedWorkflow | None = None,
+    ) -> BuildPlan:
+        """Create the incremental build plan, optionally reusing resolved data."""
+        self.timing_estimate = PlanTimingEstimate("steps", None)
+        if resolved_workflow is None:
+            resolved_workflow = self.resolve_workflow(profile_name, final_step_name)
+        elif (resolved_workflow.profile_name != profile_name or
+              resolved_workflow.final_step_name != final_step_name):
+            raise ValueError(
+                "Resolved workflow does not match the requested profile/target: "
+                f"resolved=({resolved_workflow.profile_name!r}, "
+                f"{resolved_workflow.final_step_name!r}), "
+                f"requested=({profile_name!r}, {final_step_name!r})."
+            )
+
+        command_map = resolved_workflow.command_map
+        execution_graph = resolved_workflow.execution_graph
+        context = resolved_workflow.context
         self._check_provenance(command_map, context)
+        self._plan_event("START", profile=profile_name, target=final_step_name or "DEFAULT",
+                         records=len(self.build_state), force=force_rebuild)
+        if self.state_file_path is not None:
+            self._plan_event("STATE_FILE", profile=profile_name,
+                             path=os.path.abspath(self.state_file_path),
+                             exists=os.path.exists(self.state_file_path),
+                             modified=self._plan_time(os.path.getmtime(self.state_file_path))
+                             if os.path.exists(self.state_file_path) else "MISSING")
+        else:
+            self._plan_event("STATE_FILE", profile=profile_name,
+                             path="NOT_SUPPLIED_BY_ENGINE", records=len(self.build_state))
 
         self.logger.blank(level=LogLevel.DEBUG)
         self.logger.debug("BUILD STATE")
@@ -631,10 +643,6 @@ class BuildPlanner:
                 "    lookup keys: "
                 + ", ".join(repr(key) for key in sorted(self.build_state))
             )
-
-        for node_name, command in command_map.items():
-            command["node_name"] = node_name
-            command["profile_name"] = profile_name
 
         build_order = list(nx.topological_sort(execution_graph))
         output_owners = self._validate_dependency_paths(
@@ -699,6 +707,30 @@ class BuildPlanner:
                     )
                 )
 
+        for node_name in build_order:
+            if node_name in initially_outdated:
+                reason_code, cause = initially_outdated[node_name]
+                decision = "REBUILD"
+                trigger = ""
+            elif node_name in all_nodes_to_run:
+                reason_code, cause = ReasonCode.STALE_TARGET, ""
+                decision = "REBUILD"
+                # Choose the immediate upstream node in the scheduled rebuild graph.
+                trigger = next((parent for parent in execution_graph.predecessors(node_name)
+                                if parent in all_nodes_to_run), "UNKNOWN")
+            else:
+                reason_code, cause = ReasonCode.UP_TO_DATE, ""
+                decision, trigger = "UP_TO_DATE", ""
+            self._plan_event("STEP", profile=profile_name, step=node_name,
+                             decision=decision, reason=reason_code.name,
+                             context=cause or "NONE", trigger=trigger or "NONE")
+        self._plan_event("END", profile=profile_name, rebuild=len(all_nodes_to_run),
+                         up_to_date=len(build_order)-len(all_nodes_to_run))
+
+        # Freeze progress-mode selection for this plan. The executor may update
+        # durations during execution, but that must not change this estimate.
+        self.timing_estimate = self._estimate_scheduled_timing(steps_to_run)
+
         self._log_plan_summary(
             profile_name=profile_name,
             final_step_name=final_step_name,
@@ -725,11 +757,7 @@ class BuildPlanner:
         profile_text = profile_name or "<no profile>"
         target_text = final_step_name or "<default target>"
 
-        self.logger.info("🔵 STEPS")
-        self.logger.info(f"    Target:  {target_text}")
-        self.logger.info(f"    Profile: {profile_text}")
-
-        self.logger.info(
+        self.logger.debug(
             f"    Steps:   {len(steps_to_run)} to run, "
             f"{len(steps_to_skip)} up to date"
         )
@@ -802,7 +830,15 @@ class BuildPlanner:
             final_step_name
         )
 
-        general_config = self.config[YAMLSection.GENERAL]
+        project_config = self.config[YAMLSection.PROJECT]
+        directory_config = dict(self.config.get(YAMLSection.DIR, {}))
+        directory_config.update(profile_config.get("DIR", {}))
+        # Profile variables override global project variables for this profile.
+        # Preserve the original dictionaries and their other namespaces.
+        variable_config = {
+            **self.config.get(YAMLSection.VARS, {}),
+            **profile_config.get('VARS', {}),
+        }
         parameters_config = self.config[YAMLSection.PARAMETERS]
         command_gen = CommandGenerator(
             parameters_config,
@@ -810,20 +846,23 @@ class BuildPlanner:
         )
 
         context = {
-            "profile_name": profile_name,
-            **general_config,
-            **profile_config,
+            "PROJECT": project_config,
+            "DIR": directory_config,
+            "VARS": variable_config,
+            "BUILD": {"profile_name": profile_name},
         }
-
-        input_basenames = context.get("INPUT_FILES")
-        input_dir = context.get("INPUT_DIRECTORY")
+        resolver = NamespaceResolver(context)
+        input_basenames = profile_config.get("INPUT_FILES", [])
+        input_dir = resolver.resolve(directory_config.get("INPUT", ""), location="DIR.INPUT")
 
         self._special_input_resolution = {}
 
         if input_dir and input_basenames:
             resolved_input_files = []
             for filename in input_basenames:
-                resolved_path = os.path.join(input_dir, filename)
+                resolved_name = resolver.resolve(filename, location="PROFILES.INPUT_FILES")
+                resolved_path = (resolved_name if os.path.isabs(resolved_name)
+                                 else os.path.join(input_dir, resolved_name))
                 resolved_input_files.append(resolved_path)
                 self._special_input_resolution[
                     self._normalize_path(resolved_path)
@@ -833,6 +872,9 @@ class BuildPlanner:
                 }
 
             context["INPUT_FILES"] = resolved_input_files
+        else:
+            context["INPUT_FILES"] = [resolver.resolve(name, location="PROFILES.INPUT_FILES")
+                                      for name in input_basenames]
 
         command_map: dict = {}
         resolved_outputs: dict = {}

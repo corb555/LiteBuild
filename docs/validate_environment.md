@@ -3,6 +3,8 @@
 validate_environment is a stand-alone CLI tool which verifies that an execution environment contains the  binaries and versions required by a 
 project. Requirements and version-discovery rules are declared in YAML.
 
+This should also be useable to generate a manifest report with all the versions.
+
 ## Features
 
 - **PEP 440 version constraints:** Requirements use standard PEP 440 specifiers such as `>=3.8,<4`, `~=3.8`, and `==3.8.*`.

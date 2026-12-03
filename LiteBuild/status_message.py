@@ -42,6 +42,8 @@ class ProfileStart:
     step_run_total: int
     steps_to_run: tuple[str, ...]
     event: str = field(default="profile_start", init=False)
+    progress_mode: str = "steps"
+    estimated_total_s: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +66,14 @@ class StepProgress:
     name: str
     progress: float
     event: str = field(default="step_progress", init=False)
+
+
+@dataclass(frozen=True, slots=True)
+class StepOutputProgress:
+    """Uninterpreted carriage-return tool output (not a log record)."""
+    name: str
+    text: str
+    event: str = field(default="step_output_progress", init=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +120,7 @@ StatusMessage: TypeAlias = (
     | StepsSkipped
     | StepStart
     | StepProgress
+    | StepOutputProgress
     | StepFinish
     | ProfileFinish
     | GroupFinish
@@ -126,6 +137,7 @@ _MESSAGE_TYPES: dict[str, type[StatusMessage]] = {
     "steps_skipped": StepsSkipped,
     "step_start": StepStart,
     "step_progress": StepProgress,
+    "step_output_progress": StepOutputProgress,
     "step_finish": StepFinish,
     "profile_finish": ProfileFinish,
     "group_finish": GroupFinish,

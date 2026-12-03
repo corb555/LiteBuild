@@ -73,7 +73,7 @@ PROJECT:
     Generate naturalistic shaded relief maps from raw Digital Elevation
     Model (DEM) GeoTIFFs and other sources.
 
-  DEFAULT_WORKFLOW_STEP: CreateMBTiles
+  TARGET_STEP: CreateMBTiles
   PROVENANCE_CHECK: warn
   GENERATE_WORKFLOW_MARKDOWN: true
   GENERATE_PROVENANCE_JSON: true

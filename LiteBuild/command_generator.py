@@ -5,6 +5,7 @@ import shlex
 from typing import Any, List
 
 from LiteBuild.build_logger import get_logger
+from LiteBuild.namespace_resolver import NamespaceResolver
 
 
 # command_generator.py
@@ -33,8 +34,7 @@ class CommandGenerator:
     def generate_for_node(
             self, node_name: str, node_data: dict, context: dict, resolved_outputs: dict
     ) -> dict:
-        # ... (Validation logic remains the same) ...
-        late_bound_placeholders = ["{OUTPUT}", "{INPUTS}", "{PARAMETERS}", "{POSITIONAL_FILENAMES}"]
+        late_bound_placeholders = ["{OUTPUT}", "{PARAMETERS}"]
         step_params = node_data.get("PARAMETERS", {})
         for key, value in step_params.items():
             for placeholder in late_bound_placeholders:
@@ -46,35 +46,39 @@ class CommandGenerator:
 
         final_params = self._merge_parameters(node_name, node_data, context)
 
-        all_resolved_inputs = self._resolve_all_inputs(node_name, node_data, context,
-            resolved_outputs, self.profile_config)
-
-        positional_filenames_templates = node_data.get("POSITIONAL_FILENAMES", [])
-        if isinstance(positional_filenames_templates, str):
-            positional_filenames_templates = [positional_filenames_templates]
-
+        resolved_requires = {
+            alias: resolved_outputs[producer]
+            for alias, producer in node_data.get("REQUIRES", {}).items()
+        }
+        resolved_inputs = self._resolve_named_inputs(
+            node_name, node_data.get("INPUTS", {}), context
+        )
+        # Every declared file participates in freshness checks, including
+        # execution-only prerequisites not mentioned in RULE.COMMAND.
+        all_resolved_inputs = list(dict.fromkeys([
+            *(path for value in resolved_inputs.values()
+              for path in (value if isinstance(value, list) else [value])),
+            *resolved_requires.values(),
+        ]))
+        local_context = {
+            **context, "REQUIRES": resolved_requires, "INPUTS": resolved_inputs,
+        }
         command_template = node_data["RULE"]["COMMAND"]
-        rule_name = node_data['RULE']['NAME']
 
         if "{OUTPUT}" not in command_template:
             raise ValueError(
-                f"WORKFLOW step '{node_name}': command template for rule "
-                f"'{rule_name}' is missing required {{OUTPUT}} placeholder."
+                f"WORKFLOW step '{node_name}': command template is missing required "
+                "{OUTPUT} placeholder."
             )
 
-        # Validate {INPUTS} and {POSITIONAL_FILENAMES}
-        no_inputs_flag = node_data["RULE"]["NO_INPUTS"]
-
-        has_inputs_placeholder = (
-                "{INPUTS}" in command_template or re.search(r'{INPUTS\[\d+\]}', command_template))
-
-        has_positional_placeholder = "{POSITIONAL_FILENAMES}" in command_template
-
-        if not no_inputs_flag and not has_inputs_placeholder and not has_positional_placeholder:
+        # The command may consume only a subset of named dependencies;
+        # other declarations remain valid DAG/freshness prerequisites.
+        referenced_names = re.findall(r"(?<!\$)\{(?:REQUIRES|INPUTS)\.([a-z][a-z0-9_]*)\}", command_template)
+        if (resolved_inputs and not referenced_names
+                and not node_data["RULE"]["NO_INPUTS"]):
             self.logger.warning(
-                f"WORKFLOW step '{node_name}' declares inputs but its command does not "
-                "reference {INPUTS} or {POSITIONAL_FILENAMES}. Inputs will still be "
-                "used for dependency and freshness tracking."
+                f"WORKFLOW step '{node_name}' declares INPUTS but does not directly "
+                "reference them in RULE.COMMAND; they remain freshness dependencies."
             )
 
         if final_params and "{PARAMETERS}" not in command_template:
@@ -83,146 +87,122 @@ class CommandGenerator:
                 "template does not contain {PARAMETERS}."
             )
 
-        if positional_filenames_templates and "{POSITIONAL_FILENAMES}" not in command_template:
-            raise ValueError(
-                f"WORKFLOW step '{node_name}': positional filenames are defined but "
-                "the command template does not contain {POSITIONAL_FILENAMES}."
-            )
-
         resolved_output_file = self._resolve_nested_template(node_name, node_data["OUTPUT"],
                                                              context)
         resolved_outputs[node_name] = resolved_output_file
 
-        command_hash = self._get_hash(command_template)
+        # Diagnostic identities only: neither input nor parameter hash should
+        # independently determine whether a step needs rebuilding.
+        template_hash = self._get_hash(command_template)
         inputs_hash = self._get_hash(sorted(all_resolved_inputs))
         params_hash = self._get_hash(final_params)
 
-        local_context = {**context, 'INPUTS': all_resolved_inputs, 'OUTPUT': resolved_output_file}
-        resolved_positional_filenames = self._resolve_nested_template(node_name,
-            positional_filenames_templates, local_context)
-
+        local_context["OUTPUT"] = resolved_output_file
         command_str = self._build_command_string(node_name, rule_data=node_data["RULE"],
-            inputs=all_resolved_inputs, output=resolved_output_file, params=final_params,
-            positional_filenames=resolved_positional_filenames, context=context)
+            output=resolved_output_file, params=final_params, context=local_context)
+
+        # The final expanded command is the executable operation. Its hash is
+        # the sole command-identity check used to trigger a rebuild; the template
+        # alone cannot detect profile/parameter substitutions.
+        command_hash = self._get_hash(command_str)
 
         return {
-            "cmd_string": command_str, "input_files": all_resolved_inputs,
+            "cmd_string": command_str,
+            "command_template": command_template,
+            "expanded_command": command_str,
+            "input_files": all_resolved_inputs,
+            "requires": resolved_requires,
             "output": resolved_output_file,
-            "hashes": {"command": command_hash, "inputs": inputs_hash, "params": params_hash}
+            "hashes": {
+                "command": command_hash,
+                "template": template_hash,
+                "inputs": inputs_hash,
+                "params": params_hash,
+            },
         }
 
     def _merge_parameters(self, node_name: str, node_data: dict, context: dict) -> dict:
-        rule_name = node_data["RULE"]["NAME"]
-        default_params = self.parameters_config.get(rule_name, {})
-        profile_params = self.profile_config.get("PARAMETERS", {}).get(rule_name, {})
+        """Merge parameters using the WORKFLOW step ID as the sole namespace."""
+        default_params = self.parameters_config.get(node_name, {})
+        profile_params = self.profile_config.get("PARAMETERS", {}).get(node_name, {})
         workflow_params = node_data.get("PARAMETERS", {})
 
         merged = {**default_params, **profile_params, **workflow_params}
         return self._resolve_nested_template(node_name, merged, context)
 
-    def _resolve_all_inputs(
-            self, node_name: str, node_data: dict, context: dict, resolved_outputs: dict,
-            profile_config: dict
-    ) -> List[str]:
-        all_inputs = []
-        input_templates = node_data.get("INPUTS", [])
-        if isinstance(input_templates, str):
-            input_templates = [input_templates]
+    def _resolve_named_inputs(
+            self, node_name: str, templates: dict, context: dict
+    ) -> dict[str, str | list[str]]:
+        """Resolve external input bindings independently of mapping order.
 
-        requires_list = node_data.get("REQUIRES", [])
+        ``{INPUT_FILES}`` remains the profile-supplied file collection and
+        must be the whole binding value, not part of another path.
 
-        for tmpl in input_templates:
-            match = re.fullmatch(r"{REQUIRES\[(\d+)\]}", tmpl)
-            if match:
-                dep_index = int(match.group(1))
-                if dep_index >= len(requires_list):
-                    raise ValueError(
-                        f"WORKFLOW step '{node_name}': REQUIRES index [{dep_index}] "
-                        "is out of range."
-                    )
-                dep_name = requires_list[dep_index]
-                all_inputs.append(resolved_outputs[dep_name])
-                continue
+        Args:
+            node_name: Receiving workflow step identifier.
+            templates: Named input templates from ``WORKFLOW.INPUTS``.
+            context: Resolved project, directory, variable, and build context.
 
-            if tmpl == "{INPUT_FILES}":
-                all_inputs.extend(context.get("INPUT_FILES", []))
-                continue
-
-            resolved_item = self._resolve_nested_template(node_name, tmpl, context)
-            if isinstance(resolved_item, list):
-                all_inputs.extend(resolved_item)
+        Returns:
+            Alias-to-path mappings; profile input collections remain lists.
+        """
+        resolved = {}
+        for alias, template in templates.items():
+            if template == "{INPUT_FILES}":
+                resolved[alias] = list(context.get("INPUT_FILES", []))
             else:
-                all_inputs.append(resolved_item)
-
-        return all_inputs
+                item = self._resolve_nested_template(node_name, template, context)
+                if not isinstance(item, str):
+                    raise ValueError(
+                        f"WORKFLOW.{node_name}.INPUTS.{alias} must resolve to a path."
+                    )
+                resolved[alias] = item
+        return resolved
 
     def _build_command_string(
-            self, node_name: str, rule_data: dict, inputs: List[str], output: str, params: dict,
-            positional_filenames: List[str], context: dict
+            self, node_name: str, rule_data: dict, output: str, params: dict,
+            context: dict
     ) -> str:
         template = rule_data["COMMAND"]
 
-        if "{INPUTS}" in template and not re.search(r'{INPUTS\[\d+\]}', template):
-            inputs_str = self._format_inputs_string(rule_data, inputs)
-            params_str = self._format_shell_params(params, rule_data.get("DASH", "-"),
-                rule_data.get("UNQUOTED_PARAMS", []))
-            positional_filenames_str = ""
-        else:
-            unquoted_positionals = rule_data.get("UNQUOTED_POSITIONALS", False)
-            positional_filenames_str = " ".join(
-                [f for f in positional_filenames] if unquoted_positionals else [shlex.quote(p) for p
-                                                                                in
-                                                                                positional_filenames])
-            params_str = self._format_shell_params(params, rule_data.get("DASH", "-"),
-                rule_data.get("UNQUOTED_PARAMS", []))
-            inputs_str = " ".join([shlex.quote(p) for p in inputs])
+        params_str = self._format_shell_params(
+            params, rule_data.get("DASH", "-"), rule_data.get("UNQUOTED_PARAMS", [])
+        )
 
-        template_context = {
-            **context, 'OUTPUT': output, 'INPUTS': inputs_str, 'PARAMS': params,
-            'PARAMETERS': params_str, 'POSITIONAL_FILENAMES': positional_filenames_str
-        }
+        named_references = {"REQUIRES": context["REQUIRES"], "INPUTS": context["INPUTS"]}
 
-        def resolve_input_index(match: re.Match) -> str:
-            input_index = int(match.group(1))
-            if input_index >= len(inputs):
+        def expand_named_reference(match: re.Match) -> str:
+            section, alias = match.group(1), match.group(2)
+            values = named_references[section]
+            if alias not in values:
                 raise ValueError(
-                    f"WORKFLOW step '{node_name}': INPUTS index [{input_index}] "
-                    "is out of range."
+                    f"WORKFLOW.{node_name}.RULE.COMMAND: undefined reference "
+                    f"{{{section}.{alias}}}."
                 )
-            return shlex.quote(inputs[input_index])
+            paths = values[alias]
+            if isinstance(paths, list):
+                if section != "INPUTS":
+                    raise ValueError(f"WORKFLOW.{node_name}: unexpected list REQUIRES.{alias}.")
+                return self._format_inputs_string(rule_data, paths)
+            return shlex.quote(str(paths))
 
-        final_template = re.sub(r'{INPUTS\[(\d+)\]}', resolve_input_index, template)
-
-        # ---  ITERATIVE RESOLUTION ---
-        safe_ctx = self.SafeFormatter(template_context)
-        resolved_command = final_template
-
-        # Loop to handle nested variables (e.g. {BUILD_DIR} -> build{PREVIEW})
-        for i in range(5):
-            prev = resolved_command
-            try:
-                resolved_command = resolved_command.format_map(safe_ctx)
-            except ValueError as e:
-                self._raise_formatting_error(e, node_name, final_template)
-
-            if prev == resolved_command:
-                break
-
-        resolved_command = resolved_command.strip().replace('  ', ' ')
-
-        # --- VALIDATE UNRESOLVED PLACEHOLDERS ---
-        # Look for tokens that start with Uppercase chars inside braces.
-        # This catches {PAR...}, {TYPO}, {MISSING_VAR}
-        # It ignores {}, ${VAR}, and {awk_logic}
-        unresolved = re.search(r'\{[A-Z][A-Za-z0-9_:,\.&]*\}', resolved_command)
-
-        if unresolved:
-            bad_token = unresolved.group(0)
-            raise ValueError(
-                f"WORKFLOW step '{node_name}': generated command contains unresolved "
-                f"placeholder {bad_token}.\n"
-                f"  Command template: \"{template}\""
-            )
+        # Resolve ordinary namespace expressions separately from complete shell
+        # arguments so inserted filenames are never reinterpreted as templates.
+        argument_pattern = re.compile(
+            r"(?<!\$)\{(?:(REQUIRES|INPUTS)\.([a-z][a-z0-9_]*)|(OUTPUT|PARAMETERS))\}"
+        )
+        resolver = NamespaceResolver(context)
+        location = f"WORKFLOW.{node_name}.RULE.COMMAND"
+        command_fields = {"OUTPUT": shlex.quote(output), "PARAMETERS": params_str}
+        parts = []
+        offset = 0
+        for match in argument_pattern.finditer(template):
+            parts.append(resolver.resolve(template[offset:match.start()], location=location))
+            parts.append(command_fields[match.group(3)] if match.group(3)
+                         else expand_named_reference(match))
+            offset = match.end()
+        parts.append(resolver.resolve(template[offset:], location=location))
+        resolved_command = "".join(parts).strip()
 
         try:
             shlex.split(resolved_command)
@@ -274,44 +254,21 @@ class CommandGenerator:
         return " ".join(flags)
 
     def _resolve_nested_template(self, node_name: str, data: Any, context: dict) -> Any:
-        if isinstance(data, str):
-            safe_context = self.SafeFormatter(context)
-            templated_string = data
-            for i in range(5):
-                prev_string = templated_string
-                try:
-                    try:
-                        templated_string = templated_string.format_map(safe_context)
-                    except ValueError as e:
-                        self._raise_formatting_error(e, node_name, prev_string)
-                except (FileNotFoundError, ValueError) as exc:
-                    if isinstance(exc, ValueError): raise exc
-                    # This catches the iterative safety check failure
-                    missing_key = exc.args[0]
-                    raise ValueError(
-                        f"WORKFLOW step '{node_name}': could not resolve template "
-                        f"variable '{missing_key}'.\n"
-                        f"  Context: \"{prev_string}\""
-                    ) from exc
-
-            # --- FINAL VALIDATION ---
-            try:
-                return templated_string.format_map(context)
-            except KeyError as e:
-                missing_key = e.args[0]
-                #  User-Facing Error Message
-                raise ValueError(
-                    f"WORKFLOW step '{node_name}': parameter '{{{missing_key}}}' is not "
-                    "defined in GENERAL or PROFILE settings.\n"
-                    f"  Template: \"{data}\""
-                ) from e
-
-        if isinstance(data, list):
-            return [self._resolve_nested_template(node_name, item, context) for item in data]
-        if isinstance(data, dict):
-            return {k: self._resolve_nested_template(node_name, v, context) for k, v in
-                    data.items()}
-        return data
+        """Resolve namespaces and step-local input bindings in nested values."""
+        if isinstance(data, str) and data in {"{OUTPUT}", "{PARAMETERS}"}:
+            return data
+        resolved = NamespaceResolver(context).resolve(
+            data, location=f"WORKFLOW.{node_name}"
+        )
+        if isinstance(resolved, list):
+            flattened = []
+            for item in resolved:
+                if isinstance(item, list):
+                    flattened.extend(item)
+                else:
+                    flattened.append(item)
+            return flattened
+        return resolved
 
     @staticmethod
     def _get_hash(data: Any) -> str:

@@ -24,7 +24,7 @@ class DependencyGraph:
                 graph.add_node(node_name, **config_data)
 
         for node_name, config_data in graph.nodes(data=True):
-            for dep_name in config_data.get("REQUIRES", []):
+            for dep_name in config_data.get("REQUIRES", {}).values():
                 if not graph.has_node(dep_name):
                     raise ValueError(
                         f"WORKFLOW step '{node_name}' requires undefined step "

@@ -14,9 +14,9 @@ class ReasonCode(Enum):
     COMMAND_CHANGED = (3, "Command changed")
     INPUTS_CHANGED = (4, "Input file list changed")
     PARAMS_CHANGED = (5, "Parameters changed")
-    NEWER_INPUT = (6, "Input '{context}' is newer")
+    NEWER_INPUT = (6, "Newer input: '{context}'")
     MISSING_INPUT = (7, "Input '{context}' is missing")
-    STALE_TARGET = (8, "Upstream dependency requires rebuild")
+    STALE_TARGET = (8, "Upstream requirement ran")
     FORCED = (9, "Forced rebuild")
     OUTPUT_CHANGED = (10, "Output path changed")
 

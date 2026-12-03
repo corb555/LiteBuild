@@ -26,6 +26,8 @@ from glob import has_magic
 import os
 from typing import Callable, Iterable, Mapping, Sequence
 
+from LiteBuild.namespace_resolver import resolve_template
+
 
 class ProvenanceError(ValueError):
     """Base class for provenance errors."""
@@ -150,22 +152,11 @@ def get_source_files(command_map: Mapping[str, Mapping]) -> list[str]:
 
 
 def _default_resolver(value: str, variables: Mapping[str, object]) -> str:
-    """Resolve ``{NAME}`` expressions using a mapping.
-
-    LiteBuild callers with an existing variable resolver can pass that resolver
-    to :func:`resolve_provenance` or :func:`analyze_provenance` instead.
-    """
+    """Resolve provenance references through LiteBuild's shared resolver."""
     try:
-        return value.format_map(variables)
-    except KeyError as exc:
-        missing = exc.args[0]
-        raise ProvenanceConfigError(
-            f"Unknown variable {{{missing}}} in provenance value: {value}"
-        ) from exc
-    except (ValueError, AttributeError) as exc:
-        raise ProvenanceConfigError(
-            f"Unable to resolve provenance value: {value!r}"
-        ) from exc
+        return resolve_template(value, variables, location="PROVENANCE")
+    except ValueError as exc:
+        raise ProvenanceConfigError(str(exc)) from exc
 
 
 def resolve_provenance(

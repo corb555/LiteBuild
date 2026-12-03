@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import traceback
+from pathlib import Path
 from typing import Dict, List, Optional
 
 from LiteBuild.build_engine import BuildEngine, BuildResult
@@ -125,13 +126,6 @@ def main() -> None:
         help="Return configured profiles and profile groups as JSON.",
     )
 
-    """ parser.add_argument(
-        "--vars",
-        nargs="+",
-        metavar="KEY=value",
-        help="Space-separated configuration overrides.",
-    )"""
-
     parser.add_argument(
         "--step",
         help="Build only through the specified workflow step.",
@@ -179,10 +173,7 @@ def main() -> None:
         _list_targets(args.config_file)
         return
 
-    """cli_vars = parse_cli_vars(args.vars)
-    if cli_vars is None:
-        sys.exit(1)"""
-    cli_vars = ""
+    cli_vars = {}  # No command-line namespace override option is currently exposed.
 
     log_level = _resolve_log_level(args.quiet, args.verbose)
     logger = BuildLogger(sys.stdout, log_level=log_level)
@@ -190,8 +181,6 @@ def main() -> None:
 
     try:
         engine = BuildEngine.from_file(args.config_file, cli_vars=cli_vars, max_workers=args.max_workers)
-        project_cfg = engine.config["PROJECT"]
-
         if args.describe:
             _run_describe(engine, args.profile, args.describe_output, logger)
             return
@@ -302,7 +291,17 @@ def _run_describe(
     logger: BuildLogger,
 ) -> None:
     """Generate or save a workflow description."""
-    description = engine.describe(profile_name=profile_name)
+    # Console descriptions remain Markdown; file descriptions select their
+    # writer from the requested output suffix.
+    output_format = "md"
+    if output_path:
+        output_format = Path(output_path).suffix.lower().lstrip(".")
+        if output_format not in {"md", "html"}:
+            raise ValueError(
+                f"Unsupported description filename {output_path!r}: "
+                "expected a .md or .html extension."
+            )
+    description = engine.describe(profile_name=profile_name, output_format=output_format)
 
     if output_path:
         with open(output_path, "w", encoding="utf-8") as file_obj:
@@ -318,7 +317,7 @@ def _resolve_target_step(engine: BuildEngine, explicit_step: Optional[str]) -> s
         return explicit_step
 
     project_cfg = engine.config["PROJECT"]
-    final_step_name = project_cfg["DEFAULT_WORKFLOW_STEP"]
+    final_step_name = project_cfg["TARGET_STEP"]
     return final_step_name
 
 
@@ -333,7 +332,7 @@ def _run_group(
     status_emitter: Optional[StatusEmitter],
     stop_token: StopToken,
 ) -> BuildResult:
-    """Run a configured profile group sequentially."""
+    """Run every profile in a group, continuing after individual failures."""
     profiles = engine.resolve_profile_group(group_name)
     total_profiles = len(profiles)
     group_start = time.perf_counter()
@@ -360,7 +359,7 @@ def _run_group(
     )
 
     outcome = BuildResult.COMPLETED
-    failure_text = ""
+    failed_profiles = []
 
     for index, profile_name in enumerate(profiles, start=1):
         if stop_token.stop_requested:
@@ -376,44 +375,50 @@ def _run_group(
         # Profile lifecycle status is emitted after planning, where the
         # authoritative step counts are available.
 
-        profile_engine = BuildEngine.from_file(
-            config_file,
-            max_workers=engine.max_workers,
-            cli_vars=cli_vars,
-        )
         profile_status_emitter = (
             _GroupProfileStatusEmitter(status_emitter)
             if status_emitter
             else None
         )
 
-        profile_success = profile_engine.execute(
-            profile_name=profile_name,
-            final_step_name=final_step_name,
-            logger=logger,
-            status_emitter=profile_status_emitter,
-            profile_index=index,
-            profile_total=total_profiles,
-            stop_token=stop_token,
-        )
+        try:
+            profile_engine = BuildEngine.from_file(
+                config_file,
+                max_workers=engine.max_workers,
+                cli_vars=cli_vars,
+            )
+            profile_outcome = profile_engine.execute(
+                profile_name=profile_name,
+                final_step_name=final_step_name,
+                logger=logger,
+                status_emitter=profile_status_emitter,
+                profile_index=index,
+                profile_total=total_profiles,
+                stop_token=stop_token,
+            )
+        except Exception as exc:
+            # Planning and configuration errors can occur for just one profile.
+            # Report them and still attempt the other group members.
+            profile_outcome = BuildResult.FAILED
+            logger.error(f"Profile '{profile_name}' raised {type(exc).__name__}: {exc}")
+            logger.error(traceback.format_exc())
 
         profile_elapsed = time.perf_counter() - profile_start
-        profile_outcome = profile_success
 
         if profile_outcome is BuildResult.COMPLETED:
             logger.blank()
             logger.info(f"✅ PROFILE COMPLETE  {profile_name}  {profile_elapsed:.2f}s")
-        elif profile_outcome is BuildResult.STOPPED:
+        elif profile_outcome is BuildResult.STOPPED or stop_token.stop_requested:
             outcome = BuildResult.STOPPED
             logger.blank()
             logger.info(f"■ PROFILE STOPPED  {profile_name}  {profile_elapsed:.2f}s")
             break
         else:
             outcome = BuildResult.FAILED
-            failure_text = f"Profile '{profile_name}' failed"
+            failed_profiles.append(profile_name)
             logger.blank()
-            logger.info(f"🔴 PROFILE FAILED  {profile_name}  {profile_elapsed:.2f}s")
-            break
+            logger.error(f"🔴 PROFILE FAILED  {profile_name}  {profile_elapsed:.2f}s")
+            # A failed profile does not prevent independent profiles from running.
 
     group_elapsed = time.perf_counter() - group_start
 
@@ -430,7 +435,9 @@ def _run_group(
         status_success = True
     else:
         logger.info(f"🔴 GROUP FAILED  {group_name}  {group_elapsed:.2f}s")
-        group_status_text = failure_text or "Group failed"
+        logger.error(f"   Failed profiles ({len(failed_profiles)}/{total_profiles}): "
+                     f"{', '.join(failed_profiles)}")
+        group_status_text = f"Failed profiles: {', '.join(failed_profiles)}"
         status_success = False
 
     emit_status(

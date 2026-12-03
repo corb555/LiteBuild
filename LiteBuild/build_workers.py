@@ -143,7 +143,7 @@ class BuildWorker(QObject):
         try:
             engine = BuildEngine.from_file(self.config_path, cli_vars=self.cli_vars)
             project_cfg = engine.config[YAMLSection.PROJECT]
-            final_step_name = self.step_name or project_cfg["DEFAULT_WORKFLOW_STEP"]
+            final_step_name = self.step_name or project_cfg["TARGET_STEP"]
 
             success = engine.execute(
                 final_step_name=final_step_name,
@@ -212,7 +212,7 @@ class BuildGroupWorker(QObject):
             total_profiles = len(profiles)
 
             project_cfg = engine.config[YAMLSection.PROJECT]
-            final_step_name = project_cfg["DEFAULT_WORKFLOW_STEP"]
+            final_step_name = project_cfg["TARGET_STEP"]
 
             logger.blank()
             logger.info("🔵 BUILD")
