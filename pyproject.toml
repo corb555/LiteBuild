@@ -35,3 +35,5 @@ Repository = "https://github.com/corb555/LiteBuild"
 [tool.setuptools.packages.find]
 where = ["."]
 exclude = ["tests*"]
+[tool.publish.jobs]
+Build-DevDocs = "griffe2md LiteBuild -o docs/API.md"
