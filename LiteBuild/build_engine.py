@@ -432,6 +432,9 @@ class BuildEngine:
     def resolve_profile_group(self, group_name: str) -> List[str]:
         """Resolve a profile group to its ordered profile names.
 
+        PROFILE_GROUPS maps group names to nonempty ordered lists of exact
+        PROFILES names, allowing multiple build contexts to be selected together.
+
         Raises:
             ValueError: If the group is missing, empty, or references an
                 undefined profile.

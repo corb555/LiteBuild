@@ -11,13 +11,45 @@ from LiteBuild.namespace_resolver import NamespaceResolver
 # command_generator.py
 
 class CommandGenerator:
-    """Resolve LiteBuild workflow configuration into executable command specs.
+    """Configure the command that runs a workflow step.
 
-    Command generation is intentionally quiet during normal operation. Invalid
-    configuration or unresolved templates raise descriptive exceptions so the
-    orchestration layer can log the failure once. The one non-fatal validation
-    case is when declared inputs are used only for dependency/freshness tracking
-    and are not consumed by the command string.
+    Use command templates to reference input files, outputs and parameters.
+    Declared inputs may also be used solely to determine when a step needs
+    rebuilding, without being passed to the command.
+
+    Technical:
+        Resolve LiteBuild workflow configuration into executable command specs.
+
+        Command generation is intentionally quiet during normal operation. Invalid
+        configuration or unresolved templates raise descriptive exceptions so the
+        orchestration layer can log the failure once. The one non-fatal validation
+        case is when declared inputs are used only for dependency/freshness tracking
+        and are not consumed by the command string.
+
+    Configuration:
+        PARAMETERS: Command options keyed by their exact switch names without
+            the leading dash. Top-level defaults are overridden by profile
+            options, then by WORKFLOW step options. Null omits an option;
+            normally true emits a flag, false omits it, and lists repeat the
+            flag for each value. UNQUOTED_PARAMS overrides normal formatting.
+        COMMAND: Required shell command template. Include ``{OUTPUT}`` and,
+            when parameters are defined, ``{PARAMETERS}``. Named scalar INPUTS
+            and REQUIRES references and OUTPUT are automatically shell-quoted;
+            do not wrap these placeholders in additional quotes. Ordinary
+            namespace substitutions are raw text and may require quoting.
+        DASH: Prefix for parameter switch names, default ``-``. Set to ``--``
+            for commands that use long options.
+        UNQUOTED_PARAMS: List of parameter names whose values are inserted as
+            raw shell text instead of normal quoting and flag formatting.
+            Use only when the command deliberately requires multiple tokens.
+        INPUT_STYLE: Formatting for input file collections: positional
+            (default) or switch. Scalar named references are unaffected.
+        INPUT_SWITCH_NAME: Required switch name when INPUT_STYLE is switch;
+            emitted before each file in a collection.
+        INPUT_QUOTED: Shell-quote each file in an input collection; defaults
+            to true. Does not change automatic quoting of scalar references.
+        NO_INPUTS: Suppress the warning for declared external inputs not
+            referenced in COMMAND. Declared inputs still affect freshness.
     """
 
     class SafeFormatter(dict):

@@ -49,7 +49,24 @@ class ResolvedWorkflow:
 
 
 class BuildPlanner:
-    """Analyze per-context workflow state and produce an incremental build plan."""
+    """Configure profiles that share a build workflow.
+
+    Each profile may supply different source files, directory settings,
+    variables and command options without duplicating the workflow.
+
+    Technical:
+        Analyze per-context workflow state and produce an incremental build plan.
+
+    Configuration:
+        DIR: Optional profile directory overrides. The schema accepts INPUT
+            here, which replaces the global input directory for this profile.
+        INPUT_FILES: List of input paths for the profile. Relative paths are
+            joined to the resolved DIR.INPUT when set; absolute paths remain
+            absolute. Bind the collection using ``{INPUT_FILES}`` as the
+            complete value of a workflow INPUTS entry.
+        VARS: Profile-specific values overriding matching global VARS names.
+            Other global variables remain available.
+    """
 
     def __init__(self, config: Dict, build_state: Dict, *,
                  diagnose_rebuild: bool = True,

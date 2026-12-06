@@ -39,7 +39,22 @@ class ProvenanceConfigError(ProvenanceError):
 
 @dataclass(frozen=True)
 class ProvenanceEntry:
-    """One resolved PROVENANCE declaration."""
+    """Describe the origin of a workflow source file using PROVENANCE.
+
+    Each named declaration identifies either input data or a configuration
+    asset. Exact path matches take precedence over wildcard matches. Multiple
+    equally applicable declarations are ambiguous and rejected.
+
+    Configuration:
+        INPUT: Path or glob pattern identifying source data. Exactly one of
+            INPUT and CONFIG must be supplied. Namespace references resolve
+            using the build context.
+        CONFIG: Path or glob pattern identifying a configuration asset.
+            Mutually exclusive with INPUT.
+        DESCRIPTION: Required nonempty explanation of the source.
+        ATTRIBUTION: Optional nonempty credit for the source provider.
+        CITATION: Optional nonempty citation or reference for the source.
+    """
 
     name: str
     kind: str  # "input" | "config"

@@ -17,7 +17,22 @@ _RESERVED = frozenset({"PROJECT", "DIR", "VARS", "BUILD", "REQUIRES", "INPUTS"})
 
 
 class NamespaceResolver:
-    """Resolve namespaced values with undefined-name and cycle diagnostics.
+    """Define reusable directory paths and configuration values.
+
+    Use DIR and VARS references in workflow templates to share settings
+    across steps and profiles.
+
+    Technical:
+        Resolve namespaced values with undefined-name and cycle diagnostics.
+
+    Configuration:
+        DIR: Named directory path templates, referenced as ``{DIR.NAME}``.
+            Keys use uppercase letters, digits and underscores, beginning with
+            a letter. Profile DIR.INPUT may override the global input path.
+        VARS: Named configuration values, referenced as ``{VARS.NAME}``.
+            Profile values override matching global names. Structured values
+            may be stored for applications, but template references must
+            resolve to scalars. Undefined references and cycles are errors.
 
     Args:
         context: Namespaces populated from validated configuration and LiteBuild.

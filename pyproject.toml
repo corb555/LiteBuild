@@ -35,5 +35,13 @@ Repository = "https://github.com/corb555/LiteBuild"
 [tool.setuptools.packages.find]
 where = ["."]
 exclude = ["tests*"]
+[tool.setuptools.package-data]
+LiteBuild = ["resources/help.json"]
+
+[tool.geoframework_build_catalog]
+source-roots = ["LiteBuild"]
+output = "LiteBuild/resources/help.json"
+
 [tool.publish.jobs]
+Build-Help = "geoframework-build-catalog"
 Build-DevDocs = "griffe2md LiteBuild -o docs/API.md"

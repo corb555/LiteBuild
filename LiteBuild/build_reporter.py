@@ -24,7 +24,19 @@ LOGGER = logging.getLogger(__name__)
 
 
 class BuildReporter:
-    """Describe the configured LiteBuild workflow without executing its steps."""
+    """Describe the configured LiteBuild workflow without executing its steps.
+
+    DOCS provides optional report-only metadata. It does not alter execution
+    order, dependencies, source paths or freshness checks.
+
+    Configuration:
+        GROUPS: Named workflow documentation groups. Mapping order controls
+            presentation; groups are not sequential execution phases.
+        DESCRIPTION: Optional nonempty explanation of a documentation group's
+            responsibility in the workflow report.
+        RENDER_DOC: Optional reference to separate render-process documentation,
+            displayed in the workflow report.
+    """
 
     def __init__(self, config: Dict):
         self.config = config

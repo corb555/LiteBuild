@@ -4,11 +4,34 @@ import networkx as nx
 
 
 class DependencyGraph:
-    """Construct and query LiteBuild's workflow dependency DAG.
+    """Define dependencies between workflow steps.
 
-    This component performs no direct logging. Invalid workflow structure is
-    reported by raising descriptive exceptions for the planner/orchestration
-    layer to handle.
+    Declare which files a step reads, which earlier steps must finish first,
+    and where its output is written. LiteBuild uses these relationships to
+    determine execution order and which steps need rebuilding.
+
+    Technical:
+        Construct and query LiteBuild's workflow dependency DAG.
+
+        This component performs no direct logging. Invalid workflow structure is
+        reported by raising descriptive exceptions for the planner/orchestration
+        layer to handle.
+
+    Configuration:
+        DESCRIPTION: Optional explanation of the step's purpose for reports.
+        ENABLED: Include this step in the dependency graph; defaults to true.
+            A required producer cannot be disabled while its consumer remains
+            enabled.
+        INPUTS: Mapping of lowercase aliases to external file path templates.
+            Use the entire value ``{INPUT_FILES}`` to bind the profile's file
+            collection. All declared inputs participate in freshness checks.
+        REQUIRES: Mapping of lowercase semantic aliases to exact WORKFLOW
+            producer step IDs. Each producer's output becomes an input and
+            dependency of this step. Use ``{REQUIRES.alias}`` in the command.
+        OUTPUT: Required output path template for the step. The resolved path
+            is used for freshness checks and downstream dependencies.
+        RULE: Required command-generation settings; defines the executable
+            template and formatting of arguments.
     """
 
     def __init__(self, pipeline_config: dict):

@@ -202,6 +202,9 @@ resolve_profile_group(group_name)
 
 Resolve a profile group to its ordered profile names.
 
+PROFILE_GROUPS maps group names to nonempty ordered lists of exact
+PROFILES names, allowing multiple build contexts to be selected together.
+
 **Raises:**
 
 - <code>[ValueError](#ValueError)</code> – If the group is missing, empty, or references an
@@ -725,7 +728,7 @@ Return 'Created', 'Updated', or 'Unchanged'; preserve mtime if identical.
 
 **Classes:**
 
-- [**BuildPlanner**](#LiteBuild.build_planner.BuildPlanner) – Analyze per-context workflow state and produce an incremental build plan.
+- [**BuildPlanner**](#LiteBuild.build_planner.BuildPlanner) – Configure profiles that share a build workflow.
 - [**PlanTimingEstimate**](#LiteBuild.build_planner.PlanTimingEstimate) – Historical timing for the scheduled work in one profile build.
 - [**ResolvedWorkflow**](#LiteBuild.build_planner.ResolvedWorkflow) – One profile's resolved commands, execution graph, and variable context.
 
@@ -735,7 +738,31 @@ Return 'Created', 'Updated', or 'Unchanged'; preserve mtime if identical.
 BuildPlanner(config, build_state, *, diagnose_rebuild=True, state_file_path=None)
 ```
 
+Configure profiles that share a build workflow.
+
+Each profile may supply different source files, directory settings,
+variables and command options without duplicating the workflow.
+
+<details class="technical" open markdown="1">
+<summary>Technical</summary>
+
 Analyze per-context workflow state and produce an incremental build plan.
+
+</details>
+
+<details class="configuration" open markdown="1">
+<summary>Configuration</summary>
+
+DIR: Optional profile directory overrides. The schema accepts INPUT
+    here, which replaces the global input directory for this profile.
+INPUT_FILES: List of input paths for the profile. Relative paths are
+    joined to the resolved DIR.INPUT when set; absolute paths remain
+    absolute. Bind the collection using ``{INPUT_FILES}`` as the
+    complete value of a workflow INPUTS entry.
+VARS: Profile-specific values overriding matching global VARS names.
+    Other global variables remain available.
+
+</details>
 
 **Functions:**
 
@@ -923,6 +950,21 @@ BuildReporter(config)
 ```
 
 Describe the configured LiteBuild workflow without executing its steps.
+
+DOCS provides optional report-only metadata. It does not alter execution
+order, dependencies, source paths or freshness checks.
+
+<details class="configuration" open markdown="1">
+<summary>Configuration</summary>
+
+GROUPS: Named workflow documentation groups. Mapping order controls
+    presentation; groups are not sequential execution phases.
+DESCRIPTION: Optional nonempty explanation of a documentation group's
+    responsibility in the workflow report.
+RENDER_DOC: Optional reference to separate render-process documentation,
+    displayed in the workflow report.
+
+</details>
 
 **Functions:**
 
@@ -1251,13 +1293,22 @@ step_name = step_name
 
 **Classes:**
 
-- [**CommandGenerator**](#LiteBuild.command_generator.CommandGenerator) – Resolve LiteBuild workflow configuration into executable command specs.
+- [**CommandGenerator**](#LiteBuild.command_generator.CommandGenerator) – Configure the command that runs a workflow step.
 
 #### `LiteBuild.command_generator.CommandGenerator`
 
 ```python
 CommandGenerator(parameters_config, profile_config)
 ```
+
+Configure the command that runs a workflow step.
+
+Use command templates to reference input files, outputs and parameters.
+Declared inputs may also be used solely to determine when a step needs
+rebuilding, without being passed to the command.
+
+<details class="technical" open markdown="1">
+<summary>Technical</summary>
 
 Resolve LiteBuild workflow configuration into executable command specs.
 
@@ -1266,6 +1317,37 @@ configuration or unresolved templates raise descriptive exceptions so the
 orchestration layer can log the failure once. The one non-fatal validation
 case is when declared inputs are used only for dependency/freshness tracking
 and are not consumed by the command string.
+
+</details>
+
+<details class="configuration" open markdown="1">
+<summary>Configuration</summary>
+
+PARAMETERS: Command options keyed by their exact switch names without
+    the leading dash. Top-level defaults are overridden by profile
+    options, then by WORKFLOW step options. Null omits an option;
+    normally true emits a flag, false omits it, and lists repeat the
+    flag for each value. UNQUOTED_PARAMS overrides normal formatting.
+COMMAND: Required shell command template. Include ``{OUTPUT}`` and,
+    when parameters are defined, ``{PARAMETERS}``. Named scalar INPUTS
+    and REQUIRES references and OUTPUT are automatically shell-quoted;
+    do not wrap these placeholders in additional quotes. Ordinary
+    namespace substitutions are raw text and may require quoting.
+DASH: Prefix for parameter switch names, default ``-``. Set to ``--``
+    for commands that use long options.
+UNQUOTED_PARAMS: List of parameter names whose values are inserted as
+    raw shell text instead of normal quoting and flag formatting.
+    Use only when the command deliberately requires multiple tokens.
+INPUT_STYLE: Formatting for input file collections: positional
+    (default) or switch. Scalar named references are unaffected.
+INPUT_SWITCH_NAME: Required switch name when INPUT_STYLE is switch;
+    emitted before each file in a collection.
+INPUT_QUOTED: Shell-quote each file in an input collection; defaults
+    to true. Does not change automatic quoting of scalar references.
+NO_INPUTS: Suppress the warning for declared external inputs not
+    referenced in COMMAND. Declared inputs still affect freshness.
+
+</details>
 
 **Classes:**
 
@@ -1548,7 +1630,7 @@ diagnostic logging.
 
 **Classes:**
 
-- [**DependencyGraph**](#LiteBuild.dependency_graph.DependencyGraph) – Construct and query LiteBuild's workflow dependency DAG.
+- [**DependencyGraph**](#LiteBuild.dependency_graph.DependencyGraph) – Define dependencies between workflow steps.
 
 #### `LiteBuild.dependency_graph.DependencyGraph`
 
@@ -1556,11 +1638,42 @@ diagnostic logging.
 DependencyGraph(pipeline_config)
 ```
 
+Define dependencies between workflow steps.
+
+Declare which files a step reads, which earlier steps must finish first,
+and where its output is written. LiteBuild uses these relationships to
+determine execution order and which steps need rebuilding.
+
+<details class="technical" open markdown="1">
+<summary>Technical</summary>
+
 Construct and query LiteBuild's workflow dependency DAG.
 
 This component performs no direct logging. Invalid workflow structure is
 reported by raising descriptive exceptions for the planner/orchestration
 layer to handle.
+
+</details>
+
+<details class="configuration" open markdown="1">
+<summary>Configuration</summary>
+
+DESCRIPTION: Optional explanation of the step's purpose for reports.
+ENABLED: Include this step in the dependency graph; defaults to true.
+    A required producer cannot be disabled while its consumer remains
+    enabled.
+INPUTS: Mapping of lowercase aliases to external file path templates.
+    Use the entire value ``{INPUT_FILES}`` to bind the profile's file
+    collection. All declared inputs participate in freshness checks.
+REQUIRES: Mapping of lowercase semantic aliases to exact WORKFLOW
+    producer step IDs. Each producer's output becomes an input and
+    dependency of this step. Use ``{REQUIRES.alias}`` in the command.
+OUTPUT: Required output path template for the step. The resolved path
+    is used for freshness checks and downstream dependencies.
+RULE: Required command-generation settings; defines the executable
+    template and formatting of arguments.
+
+</details>
 
 **Functions:**
 
@@ -2153,7 +2266,7 @@ command generator.
 
 **Classes:**
 
-- [**NamespaceResolver**](#LiteBuild.namespace_resolver.NamespaceResolver) – Resolve namespaced values with undefined-name and cycle diagnostics.
+- [**NamespaceResolver**](#LiteBuild.namespace_resolver.NamespaceResolver) – Define reusable directory paths and configuration values.
 
 **Functions:**
 
@@ -2165,7 +2278,30 @@ command generator.
 NamespaceResolver(context, *, allowed_locals=frozenset())
 ```
 
+Define reusable directory paths and configuration values.
+
+Use DIR and VARS references in workflow templates to share settings
+across steps and profiles.
+
+<details class="technical" open markdown="1">
+<summary>Technical</summary>
+
 Resolve namespaced values with undefined-name and cycle diagnostics.
+
+</details>
+
+<details class="configuration" open markdown="1">
+<summary>Configuration</summary>
+
+DIR: Named directory path templates, referenced as ``{DIR.NAME}``.
+    Keys use uppercase letters, digits and underscores, beginning with
+    a letter. Profile DIR.INPUT may override the global input path.
+VARS: Named configuration values, referenced as ``{VARS.NAME}``.
+    Profile values override matching global names. Structured values
+    may be stored for applications, but template references must
+    resolve to scalars. Undefined references and cycles are errors.
+
+</details>
 
 **Parameters:**
 
@@ -2247,7 +2383,7 @@ Core rules
 - [**ProvenanceAmbiguity**](#LiteBuild.provenance.ProvenanceAmbiguity) – A source path matched more than one equally valid provenance entry.
 - [**ProvenanceAnalysis**](#LiteBuild.provenance.ProvenanceAnalysis) – Complete provenance analysis for one resolved workflow.
 - [**ProvenanceConfigError**](#LiteBuild.provenance.ProvenanceConfigError) – Raised when the PROVENANCE section itself is invalid.
-- [**ProvenanceEntry**](#LiteBuild.provenance.ProvenanceEntry) – One resolved PROVENANCE declaration.
+- [**ProvenanceEntry**](#LiteBuild.provenance.ProvenanceEntry) – Describe the origin of a workflow source file using PROVENANCE.
 - [**ProvenanceError**](#LiteBuild.provenance.ProvenanceError) – Base class for provenance errors.
 - [**SourceProvenance**](#LiteBuild.provenance.SourceProvenance) – Resolved provenance for one workflow source file.
 
@@ -2357,7 +2493,25 @@ Raised when the PROVENANCE section itself is invalid.
 ProvenanceEntry(name, kind, pattern, description, attribution, citation, is_exact)
 ```
 
-One resolved PROVENANCE declaration.
+Describe the origin of a workflow source file using PROVENANCE.
+
+Each named declaration identifies either input data or a configuration
+asset. Exact path matches take precedence over wildcard matches. Multiple
+equally applicable declarations are ambiguous and rejected.
+
+<details class="configuration" open markdown="1">
+<summary>Configuration</summary>
+
+INPUT: Path or glob pattern identifying source data. Exactly one of
+    INPUT and CONFIG must be supplied. Namespace references resolve
+    using the build context.
+CONFIG: Path or glob pattern identifying a configuration asset.
+    Mutually exclusive with INPUT.
+DESCRIPTION: Required nonempty explanation of the source.
+ATTRIBUTION: Optional nonempty credit for the source provider.
+CITATION: Optional nonempty citation or reference for the source.
+
+</details>
 
 **Attributes:**
 
@@ -2535,7 +2689,7 @@ implementation.  When omitted, Python ``str.format_map`` is used.
 **Classes:**
 
 - [**LiteBuildValidator**](#LiteBuild.schema.LiteBuildValidator) – A custom Cerberus Validator that enforces LiteBuild's naming conventions
-- [**YAMLSection**](#LiteBuild.schema.YAMLSection) – Enumeration for different sections in the YAML configuration.
+- [**YAMLSection**](#LiteBuild.schema.YAMLSection) – Define the top-level sections of a LiteBuild configuration.
 
 **Attributes:**
 
@@ -2564,7 +2718,29 @@ and the use of WORKFLOW step IDs as the canonical step identity.
 
 Bases: <code>[StrEnum](#enum.StrEnum)</code>
 
-Enumeration for different sections in the YAML configuration.
+Define the top-level sections of a LiteBuild configuration.
+
+PROJECT identifies the build and its default target; DIR and VARS supply
+named template values. WORKFLOW defines the dependency graph, PARAMETERS
+supplies command options, and PROFILES specializes the build for each area.
+PROFILE_GROUPS selects batches of profiles. PROVENANCE and DOCS describe
+source ownership and workflow presentation.
+
+<details class="configuration" open markdown="1">
+<summary>Configuration</summary>
+
+NAME: Required project name, used to identify the build.
+DESCRIPTION: Required project description for workflow reports.
+TARGET_STEP: Default final WORKFLOW step ID. The selected target and
+    its transitive prerequisites determine the execution subgraph.
+PROVENANCE_CHECK: Missing source provenance policy: off (default),
+    warn, or fail. Ambiguous matches are invalid regardless of policy.
+GENERATE_WORKFLOW_MARKDOWN: Optional boolean, default false. Accepted
+    by the schema but not consumed by the current LiteBuild engine.
+GENERATE_PROVENANCE_JSON: Optional boolean, default false. Accepted
+    by the schema but not consumed by the current LiteBuild engine.
+
+</details>
 
 **Attributes:**
 

@@ -8,7 +8,26 @@ from cerberus import Validator
 
 
 class YAMLSection(StrEnum):
-    """Enumeration for different sections in the YAML configuration."""
+    """Define the top-level sections of a LiteBuild configuration.
+
+    PROJECT identifies the build and its default target; DIR and VARS supply
+    named template values. WORKFLOW defines the dependency graph, PARAMETERS
+    supplies command options, and PROFILES specializes the build for each area.
+    PROFILE_GROUPS selects batches of profiles. PROVENANCE and DOCS describe
+    source ownership and workflow presentation.
+
+    Configuration:
+        NAME: Required project name, used to identify the build.
+        DESCRIPTION: Required project description for workflow reports.
+        TARGET_STEP: Default final WORKFLOW step ID. The selected target and
+            its transitive prerequisites determine the execution subgraph.
+        PROVENANCE_CHECK: Missing source provenance policy: off (default),
+            warn, or fail. Ambiguous matches are invalid regardless of policy.
+        GENERATE_WORKFLOW_MARKDOWN: Optional boolean, default false. Accepted
+            by the schema but not consumed by the current LiteBuild engine.
+        GENERATE_PROVENANCE_JSON: Optional boolean, default false. Accepted
+            by the schema but not consumed by the current LiteBuild engine.
+    """
     PROJECT = "PROJECT"
     DOCS = "DOCS"
     DIR = "DIR"
