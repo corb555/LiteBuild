@@ -2,6 +2,10 @@ import html
 from dataclasses import dataclass
 from typing import Any, Iterable
 
+from LiteBuild.markdown_writer import (
+    _Contents, BRAND_ACCENT, BRAND_TEXT, BRAND_EDGE, brand_dependency_diagram,
+)
+
 
 @dataclass(frozen=True)
 class _HtmlFragment:
@@ -23,13 +27,24 @@ class HtmlWriter:
             padding: 0 1.25rem;
         }
         h1, h2, h3, h4 {
-            color: #111827;
+            color: #434b56;
             margin-top: 1.5rem;
             margin-bottom: 0.5rem;
         }
+        h1, h2 {
+            background: #434b56;
+            color: #eef2f5;
+            padding: 0.25em 0.5em;
+            border-radius: 4px;
+        }
+        h2 { font-size: 1.05em; }
+        h3 { color: #434b56; background: transparent; }
+        a { color: #434b56; }
+        .toc { border-left: 3px solid #606b7a; padding: 0.5rem 1rem; }
+        .toc ul { list-style: none; }
         hr {
             border: 0;
-            border-top: 1px solid #e5e7eb;
+            border-top: 1px solid #d8dcde;
             margin: 1.5rem 0;
         }
         code {
@@ -41,7 +56,7 @@ class HtmlWriter:
         }
         pre {
             background: #f8fafc;
-            border: 1px solid #e5e7eb;
+            border: 1px solid #d8dcde;
             border-radius: 6px;
             padding: 0.85rem 1rem;
             overflow-x: auto;
@@ -57,8 +72,8 @@ class HtmlWriter:
         blockquote {
             margin: 0.75rem 0;
             padding: 0.5rem 1rem;
-            border-left: 4px solid #d1d5db;
-            color: #4b5563;
+            border-left: 4px solid #606b7a;
+            color: #434b56;
             background: #f9fafb;
         }
         .line-group {
@@ -68,13 +83,14 @@ class HtmlWriter:
             margin: 0.5rem 0 1rem 0;
             padding-left: 1.5rem;
         }
-    """.strip()
+    """.strip().replace("#434b56", BRAND_ACCENT).replace("#eef2f5", BRAND_TEXT).replace("#606b7a", BRAND_EDGE)
 
     def __init__(self, title: str = "Workflow Report") -> None:
         self._title = title
         self._blocks: list[str] = []
         self._line_group: list[str] = []
         self._has_mermaid = False
+        self._contents = _Contents()
 
     # --- Inline helpers ---
 
@@ -106,7 +122,29 @@ class HtmlWriter:
     def header(self, level: int, text: str) -> None:
         self._flush_lines()
         level = max(1, min(6, level))
-        self._blocks.append(f"<h{level}>{html.escape(text.strip())}</h{level}>")
+        text = text.strip()
+        anchor = self._contents.register(level, text)
+        self._blocks.append(f'<h{level} id="{anchor}">{html.escape(text)}</h{level}>')
+
+    def table_of_contents(self, max_depth: int = 3) -> None:
+        """Insert a deferred contents list at the current document position.
+
+        Args:
+            max_depth: Deepest heading level to include (2 through 6).
+                Level-one document titles are excluded.
+        """
+        self._flush_lines()
+        self._contents.request(len(self._blocks), max_depth)
+        self._blocks.append("")
+
+    def _render_contents(self, max_depth: int) -> str:
+        entries = self._contents.entries(max_depth)
+        if not entries:
+            return ""
+        items = [f'<li style="margin-left:{level - 2}em">'
+                 f'<a href="#{anchor}">{html.escape(text)}</a></li>'
+                 for level, text, anchor in entries]
+        return '<nav class="toc" aria-label="Contents"><strong>Contents</strong><ul>\n' + "\n".join(items) + "\n</ul></nav>"
 
     def line(self, *parts: Any) -> None:
         self._line_group.append(self._render_parts(parts))
@@ -138,7 +176,9 @@ class HtmlWriter:
         escaped = html.escape(code.rstrip())
         self._blocks.append(f"<pre><code{class_attr}>{escaped}</code></pre>")
 
-    def mermaid_diagram(self, diagram: str) -> None:
+    def mermaid_diagram(self, diagram: str, *, dependency_graph: bool = False) -> None:
+        if dependency_graph:
+            diagram = brand_dependency_diagram(diagram)
         self._flush_lines()
         self._has_mermaid = True
         escaped = html.escape(diagram.rstrip(), quote=False)
@@ -150,7 +190,11 @@ class HtmlWriter:
 
     def render(self) -> str:
         self._flush_lines()
-        body = "\n".join(self._blocks)
+        body = "\n".join(
+            self._render_contents(self._contents.placements[index])
+            if index in self._contents.placements else block
+            for index, block in enumerate(self._blocks)
+        )
         mermaid_script = ""
         if self._has_mermaid:
             mermaid_script = (

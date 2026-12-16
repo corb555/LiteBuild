@@ -38,10 +38,69 @@ exclude = ["tests*"]
 [tool.setuptools.package-data]
 LiteBuild = ["resources/help.json"]
 
-[tool.geoframework_build_catalog]
-source-roots = ["LiteBuild"]
-output = "LiteBuild/resources/help.json"
+[tool.dependencies.catalog]
+numpy = { version = "~=2.2.6", group = "core" }
+YMLEditor = { version = "~=1.7.1", group = "core" }
+rasterio = { version = "~=1.4.3", group = "core" }
+scipy = { version = "~=1.16.2", group = "core" }
+PyYAML = { version = "~=6.0.2", group = "core", imports = ["yaml"] }
+tqdm = { version = "~=4.67.1", group = "core" }
+PySide6 = { version = ">=6.8.0", group = "core" }
+"ruamel.yaml" = { version = "", group = "core" }
+Pillow = { version = "", group = "core", imports = ["PIL"] }
+GDAL = { version = "", group = "core", imports = ["osgeo"] }
+pytest = { version = "", group = "test" }
+LiteBuild = { version = "", group = "core" }
+Cerberus = { version = "", group = "core", imports = ["cerberus"] }
+Fiona = { version = "", group = "core", imports = ["fiona"] }
+pandas = { version = "", group = "core" }
+pyproj = { version = "", group = "core" }
+GeoFramework = { version = "", group = "core", imports = ["geo_framework"] }
+opencv-python-headless = { version = "", group = "core", imports = ["cv2"] }
+scikit-image = { version = "", group = "core", imports = ["skimage"] }
+shapely = { version = "", group = "core" }
+
+[tool.griffe2md]
+# Docstring rendering
+docstring_style = "google"
+docstring_section_style = "table"
+
+# API signatures and identity
+show_signature = true
+show_signature_annotations = true
+show_object_full_path = true
+show_bases = true
+annotations_path = "brief"
+merge_init_into_class = true
+
+# Member selection
+show_submodules = true
+show_if_no_docstring = false
+inherited_members = false
+filters = [
+    "!^_",
+    "!^[A-Z][A-Z0-9_]+$",
+]
+
+# Organization geoframework_build_usage
+members_order = "alphabetical"
+group_by_category = true
+summary = true
+heading_level = 2
+
+# Static analysis
+allow_inspection = false
+force_inspection = false
+load_external_modules = false
 
 [tool.publish.jobs]
 Build-Help = "geoframework-build-catalog"
-Build-DevDocs = "griffe2md LiteBuild -o docs/API.md"
+Build-ApiDocs = "geoframework-build-api"
+
+
+[tool.geoframework_build_api]
+package = "LiteBuild"
+
+[tool.geoframework_build_catalog]
+source-roots = ["LiteBuild"]
+output = "LiteBuild/resources/catalog.json"

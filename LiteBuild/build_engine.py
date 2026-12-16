@@ -263,6 +263,7 @@ class BuildEngine:
                     steps_to_run=steps_to_run,
                     progress_mode=timing.mode,
                     estimated_total_s=timing.estimated_total_s,
+                    step_estimates_s=timing.step_estimates_s,
                 ),
             )
 

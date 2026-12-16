@@ -5,7 +5,7 @@ import re
 import shlex
 import time
 from pathlib import Path
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, Tuple
 
 import networkx as nx
@@ -26,11 +26,14 @@ class PlanTimingEstimate:
     `estimated_total_s` is present only in time-based mode. The estimate is
     intentionally the sum of the last successful durations, without predicting
     parallel speedup. A missing/invalid duration selects step-count fallback.
+    ``step_estimates_s`` contains a snapshot of each scheduled duration in
+    time-based mode and is empty in step-count mode.
     """
 
     mode: str  # "time" or "steps"
     estimated_total_s: float | None
     missing_steps: tuple[str, ...] = ()
+    step_estimates_s: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -566,7 +569,7 @@ class BuildPlanner:
         if not steps_to_run:
             return PlanTimingEstimate("steps", None)
 
-        total = 0.0
+        estimates: dict[str, float] = {}
         missing: list[str] = []
         for step in steps_to_run:
             record = self.build_state.get(step.node_name)
@@ -576,11 +579,12 @@ class BuildPlanner:
                     not math.isfinite(duration) or duration <= 0):
                 missing.append(step.node_name)
             else:
-                total += float(duration)
+                estimates[step.node_name] = float(duration)
 
+        total = sum(estimates.values())
         if missing or not math.isfinite(total) or total <= 0:
             return PlanTimingEstimate("steps", None, tuple(missing))
-        return PlanTimingEstimate("time", total)
+        return PlanTimingEstimate("time", total, step_estimates_s=estimates)
 
     def resolve_workflow(
         self,

@@ -35,6 +35,8 @@ class GroupStart:
 
 @dataclass(frozen=True, slots=True)
 class ProfileStart:
+    """Profile plan with historical step estimates (empty in step-count mode)."""
+
     name: str
     index: int
     total: int
@@ -44,6 +46,7 @@ class ProfileStart:
     event: str = field(default="profile_start", init=False)
     progress_mode: str = "steps"
     estimated_total_s: float | None = None
+    step_estimates_s: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
