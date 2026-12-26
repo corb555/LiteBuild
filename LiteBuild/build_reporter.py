@@ -23,15 +23,16 @@ LOGGER = logging.getLogger(__name__)
 
 
 class BuildReporter:
-    """Describe the configured LiteBuild workflow without executing its steps.
+    """The Build Reporter generates an outline of the configured workflow.
 
-    DOCS provides optional report-only metadata. It does not alter execution
-    order, dependencies, source paths or freshness checks.
+    The DOCS section controls the organization and  content of the Pipeline
+    Configuration Guide.
+    Use it to describe major workflow groups, specify their presentation order, and reference separate
+    render-process documentation. This makes complex build pipelines easier to understand and maintain.
 
     Configuration:
-        GROUPS: Named workflow documentation groups. Mapping order controls
-            presentation; groups are not sequential execution phases.
-        DESCRIPTION: Optional nonempty explanation of a documentation group's
+        GROUPS: Named workflow documentation groups.
+        DESCRIPTION: Optional explanation of a documentation group's
             responsibility in the workflow report.
         RENDER_DOC: Optional reference to separate render-process documentation,
             displayed in the workflow report.

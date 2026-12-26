@@ -37,8 +37,8 @@ class CommandGenerator:
             and REQUIRES references and OUTPUT are automatically shell-quoted;
             do not wrap these placeholders in additional quotes. Ordinary
             namespace substitutions are raw text and may require quoting.
-        DASH: Prefix for parameter switch names, default ``-``. Set to ``--``
-            for commands that use long options.
+        DASH: Prefix for parameter switch names, default ``-``. Some utilities
+        use a single dash and some use double.  Set to ``--`` for double.
         UNQUOTED_PARAMS: List of parameter names whose values are inserted as
             raw shell text instead of normal quoting and flag formatting.
             Use only when the command deliberately requires multiple tokens.

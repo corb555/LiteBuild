@@ -8,25 +8,21 @@ from cerberus import Validator
 
 
 class YAMLSection(StrEnum):
-    """Define the top-level sections of a LiteBuild configuration.
+    """Top-level sections of a LiteBuild configuration.
 
-    PROJECT identifies the build and its default target; DIR and VARS supply
-    named template values. WORKFLOW defines the dependency graph, PARAMETERS
+    PROJECT identifies the build and its default target;
+    DIR and VARS supply named template values. WORKFLOW defines the dependency graph, PARAMETERS
     supplies command options, and PROFILES specializes the build for each area.
     PROFILE_GROUPS selects batches of profiles. PROVENANCE and DOCS describe
     source ownership and workflow presentation.
 
     Configuration:
         NAME: Required project name, used to identify the build.
-        DESCRIPTION: Required project description for workflow reports.
-        TARGET_STEP: Default final WORKFLOW step ID. The selected target and
-            its transitive prerequisites determine the execution subgraph.
+        DESCRIPTION: Project description .
+        TARGET_STEP: Final WORKFLOW step ID. The selected target and
+            its prerequisites determine the execution steps.
         PROVENANCE_CHECK: Missing source provenance policy: off (default),
-            warn, or fail. Ambiguous matches are invalid regardless of policy.
-        GENERATE_WORKFLOW_MARKDOWN: Optional boolean, default false. Accepted
-            by the schema but not consumed by the current LiteBuild engine.
-        GENERATE_PROVENANCE_JSON: Optional boolean, default false. Accepted
-            by the schema but not consumed by the current LiteBuild engine.
+            warn, or fail.
     """
     PROJECT = "PROJECT"
     DOCS = "DOCS"
@@ -122,7 +118,7 @@ class LiteBuildValidator(Validator):
 # Parameter Section
 # PARAMETERS namespaces use the exact WORKFLOW step ID.
 parameter_set_schema = {
-    'type': 'dict', 'valuesrules': {
+    'type': 'dict', 'meta': {'editable_keys': True}, 'valuesrules': {
         'type': ['string', 'number', 'boolean', 'list'], 'schema': {'type': 'string'},
         'nullable': True
     }
@@ -202,12 +198,12 @@ workflow_step_schema = {
         'type': 'dict',
         'keysrules': {'type': 'string', 'regex': r'^[a-z][a-z0-9_]*$'},
         'valuesrules': {'type': 'string', 'check_with': 'pascalcase'},
-        'default': {}, 'meta': {'references': 'WORKFLOW'},
+        'default': {}, 'meta': {'references': 'WORKFLOW', 'editable_keys': True},
     }, 'INPUTS': {
         'type': 'dict',
         'keysrules': {'type': 'string', 'regex': r'^[a-z][a-z0-9_]*$'},
         'valuesrules': {'type': 'string', 'empty': False},
-        'default': {},
+        'default': {}, 'meta': {'editable_keys': True},
     }, 'PARAMETERS': {**parameter_set_schema, 'default': {}}
 }
 
@@ -259,15 +255,15 @@ BUILD_SCHEMA = {
         'type': 'dict',
         'keysrules': {'type': 'string', 'regex': r'^[A-Z][A-Z0-9_]*$'},
         'valuesrules': {'type': 'string'},
-        'default': {},
+        'default': {}, 'meta': {'editable_keys': True},
     }, 'VARS': {
         'type': 'dict',
         'keysrules': {'type': 'string', 'regex': r'^[A-Z][A-Z0-9_]*$'},
         'valuesrules': variable_value_schema,
-        'default': {},
+        'default': {}, 'meta': {'editable_keys': True},
     }, 'PARAMETERS': {
         'type': 'dict', 'valuesrules': parameter_set_schema, 'check_with': 'parameter_step_ids',
-        'default': {},
+        'default': {}, 'meta': {'editable_keys': True},
     },
 
     'PROVENANCE': {
@@ -292,11 +288,12 @@ BUILD_SCHEMA = {
                     'type': 'dict',
                     'keysrules': {'type': 'string', 'regex': r'^[A-Z][A-Z0-9_]*$'},
                     'valuesrules': variable_value_schema,
-                    'default': {},
+                    'default': {}, 'meta': {'editable_keys': True},
                 },
                 'PARAMETERS': {
                     'type': 'dict', 'valuesrules': parameter_set_schema,
-                    'check_with': 'parameter_step_ids', 'default': {}
+                    'check_with': 'parameter_step_ids', 'default': {},
+                    'meta': {'editable_keys': True},
                 }
             }
         }, 'default': {}
@@ -309,6 +306,7 @@ BUILD_SCHEMA = {
     }, 'WORKFLOW': {
         'type': 'dict', 'required': True,
         'keysrules': {'type': 'string', 'check_with': 'pascalcase'},
-        'valuesrules': {'type': 'dict', 'schema': workflow_step_schema}
+        'valuesrules': {'type': 'dict', 'schema': workflow_step_schema},
+        'meta': {'editable_keys': True},
     }
 }

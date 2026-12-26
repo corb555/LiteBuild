@@ -1,5 +1,17 @@
 # LiteBuild Change Log
 
+## 2026-12-19
+
+<!-- deployment:d81404314d0ac70495e44af51cac594765f0a508a1440140762fc62b62e93aa8 -->
+### 22:15 — Enable editable mapping keys in LiteBuild forms
+
+Opt in WORKFLOW, REQUIRES, INPUTS, global DIR, global and profile VARS, and all dynamic PARAMETERS mappings to GeoFramework editable keys. Preserve existing validation, defaults, execution behavior and fixed-schema fields.
+
+1 modified file
+
+- ` LiteBuild/schema.py ` — Modified
+
+
 ## 2026-12-10
 
 <!-- deployment:6644de219a3acc6ed9b29350156d9f4205eb598472f240e525312f94246a6210 -->
